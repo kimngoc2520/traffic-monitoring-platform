@@ -1,0 +1,1 @@
+﻿# TODO: Synthetic data generation scaffold; no data is generated at scaffold time.

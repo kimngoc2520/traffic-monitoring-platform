@@ -1,0 +1,1 @@
+﻿# TODO: Elasticsearch mappings scaffold.

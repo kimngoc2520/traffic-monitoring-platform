@@ -1,0 +1,1 @@
+﻿# TODO: Shared constants scaffold.

@@ -1,0 +1,1 @@
+﻿# Architecture decisions`r`n`r`nTODO: Ghi lại các quyết định kiến trúc đã được thống nhất.
