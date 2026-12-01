@@ -1,1 +1,1 @@
-﻿# TODO: Traffic count schema scaffold.
+# TODO: Traffic count schema scaffold.

@@ -1,1 +1,1 @@
-﻿# TODO: Bronze layer scaffold.
+# TODO: Bronze layer scaffold.

@@ -1,1 +1,1 @@
-﻿# TODO: Streaming entry point scaffold.
+# TODO: Streaming entry point scaffold.

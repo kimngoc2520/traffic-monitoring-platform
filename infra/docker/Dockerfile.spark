@@ -1,1 +1,18 @@
-﻿# TODO: Define Spark image when deployment is designed.
+﻿FROM apache/spark:3.5.5
+
+USER root
+
+ENV PYTHONPATH=/opt/app \
+    SPARK_CHECKPOINT_DIR=/opt/spark/checkpoints \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN mkdir -p /opt/spark/checkpoints /opt/app \
+    && chmod 1777 /opt/spark/checkpoints
+
+COPY src /opt/app/src
+COPY configs /opt/app/configs
+
+# The Spark image user is uid 185. Checkpoints stay on the mounted volume,
+# not in MinIO. The streaming job itself is a later task.
+USER 185
+WORKDIR /opt/app

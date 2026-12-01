@@ -1,1 +1,1 @@
-﻿# TODO: Gold layer scaffold.
+# TODO: Gold layer scaffold.

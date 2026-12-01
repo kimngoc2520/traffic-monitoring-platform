@@ -1,1 +1,18 @@
-﻿# TODO: Define optional vision image when deployment is designed.
+﻿# Python 3.11 matches the Spark 3.5.5 images. Track A does not use this image.
+FROM python:3.11.11-slim-bookworm
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY pyproject.toml .
+COPY src ./src
+COPY configs ./configs
+
+CMD ["python", "-c", "print('optional vision image; Track A does not require it')"]

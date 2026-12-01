@@ -1,1 +1,1 @@
-﻿# TODO: Training scaffold.
+# TODO: Training scaffold.

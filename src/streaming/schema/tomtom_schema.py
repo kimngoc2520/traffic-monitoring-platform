@@ -1,1 +1,1 @@
-﻿# TODO: TomTom schema scaffold.
+# TODO: TomTom schema scaffold.

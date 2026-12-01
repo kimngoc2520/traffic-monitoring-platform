@@ -1,1 +1,1 @@
-﻿# TODO: Index writer scaffold.
+# TODO: Index writer scaffold.

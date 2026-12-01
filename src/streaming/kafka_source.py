@@ -1,1 +1,1 @@
-﻿# TODO: Kafka source scaffold.
+# TODO: Kafka source scaffold.

@@ -1,1 +1,1 @@
-﻿# TODO: Collector scaffold.
+# TODO: Collector scaffold.

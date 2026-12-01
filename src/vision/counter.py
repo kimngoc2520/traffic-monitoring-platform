@@ -1,1 +1,1 @@
-﻿# TODO: Vehicle counting scaffold.
+# TODO: Vehicle counting scaffold.

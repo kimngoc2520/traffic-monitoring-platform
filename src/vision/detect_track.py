@@ -1,1 +1,1 @@
-﻿# TODO: Computer vision detection scaffold.
+# TODO: Computer vision detection scaffold.

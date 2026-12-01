@@ -1,1 +1,29 @@
-﻿# TODO: Khai báo cấu hình ứng dụng.
+﻿# Non-secret application settings. Secrets belong in the environment (.env).
+app:
+  name: traffic-monitoring-platform
+  # Storage timestamps are UTC. Display conversion is a later concern.
+  timezone: UTC
+  # Track A collection interval: 10 minutes. This is the only place the interval is set.
+  polling_interval_seconds: 600
+  prediction:
+    target: speed_ratio
+    horizons_minutes: [10, 20, 30]
+  congestion:
+    # The numeric threshold and EWMA span are not defined in the architecture notes.
+    # Leave them unset. Do not invent values here.
+    speed_ratio_threshold: null
+    ewma_enabled: true
+    ewma_span: null
+  logging:
+    level_env: LOG_LEVEL
+    default_level: INFO
+
+storage:
+  lake: minio
+  serving: elasticsearch
+  # Spark Structured Streaming checkpoints use the Docker volume at
+  # SPARK_CHECKPOINT_DIR. They are not written to MinIO.
+  buckets:
+    bronze: bronze
+    silver: silver
+    gold: gold

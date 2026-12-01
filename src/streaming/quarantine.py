@@ -1,1 +1,1 @@
-﻿# TODO: Quarantine scaffold.
+# TODO: Quarantine scaffold.

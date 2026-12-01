@@ -1,1 +1,1 @@
-﻿# TODO: Analytics entry point scaffold.
+# TODO: Analytics entry point scaffold.

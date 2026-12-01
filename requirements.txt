@@ -1,1 +1,15 @@
-﻿# TODO: Khai báo dependencies sau khi thống nhất môi trường triển khai.
+﻿# Foundation dependencies for Python 3.11.
+# Spark 3.5.5 (apache/spark:3.5.5) supports Python 3.8 and does not support 3.13.
+# The project target is 3.11, which stays inside that range. CI and the
+# application images use 3.11. Do not add clients for Kafka, MinIO, Elasticsearch,
+# or PySpark until the module that imports them is implemented.
+#
+# Planned pins when those modules start:
+#   pyspark==3.5.5          # same version as apache/spark:3.5.5
+#   Elasticsearch client in the 8.17 line, matching elasticsearch:8.17.3
+#   MinIO and Kafka clients pinned against the image tags in docker-compose.yml
+
+PyYAML==6.0.2
+python-dotenv==1.0.1
+pytest==8.3.4
+ruff==0.17.6

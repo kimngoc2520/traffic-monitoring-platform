@@ -1,1 +1,1 @@
-﻿# TODO: Baseline model scaffold.
+# TODO: Baseline model scaffold.

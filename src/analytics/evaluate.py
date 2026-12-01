@@ -1,1 +1,1 @@
-﻿# TODO: Evaluation scaffold.
+# TODO: Evaluation scaffold.

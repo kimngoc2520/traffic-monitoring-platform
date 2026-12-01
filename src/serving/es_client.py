@@ -1,1 +1,1 @@
-﻿# TODO: Elasticsearch client scaffold.
+# TODO: Elasticsearch client scaffold.

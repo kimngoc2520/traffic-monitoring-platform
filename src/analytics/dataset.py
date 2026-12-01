@@ -1,1 +1,1 @@
-﻿# TODO: Dataset scaffold.
+# TODO: Dataset scaffold.

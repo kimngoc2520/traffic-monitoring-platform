@@ -1,1 +1,18 @@
-﻿# TODO: Define analytics image when deployment is designed.
+﻿FROM python:3.11.11-slim-bookworm
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY pyproject.toml .
+COPY src ./src
+COPY configs ./configs
+
+# Training and prediction jobs are later tasks. This image only has the runtime.
+CMD ["python", "-c", "from src.common.config import load_settings; load_settings(load_env_file=False); print('analytics image ready; prediction is not implemented')"]

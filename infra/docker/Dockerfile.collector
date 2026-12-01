@@ -1,1 +1,18 @@
-﻿# TODO: Define collector image when deployment is designed.
+﻿FROM python:3.11.11-slim-bookworm
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY pyproject.toml .
+COPY src ./src
+COPY configs ./configs
+
+# The collector process is intentionally not started. Module 1 is a later task.
+CMD ["python", "-c", "from src.common.config import load_settings; load_settings(load_env_file=False); print('collector image ready; TomTom ingestion is not implemented')"]

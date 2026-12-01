@@ -1,1 +1,1 @@
-﻿# TODO: Add schema tests after implementation.
+# TODO: Add schema tests after implementation.

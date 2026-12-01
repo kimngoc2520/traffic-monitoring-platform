@@ -1,1 +1,1 @@
-﻿# TODO: Location manager scaffold.
+# TODO: Location manager scaffold.

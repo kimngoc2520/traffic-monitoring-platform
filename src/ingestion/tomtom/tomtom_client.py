@@ -1,1 +1,1 @@
-﻿# TODO: TomTom client scaffold.
+# TODO: TomTom client scaffold.

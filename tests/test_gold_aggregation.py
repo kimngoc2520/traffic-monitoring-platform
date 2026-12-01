@@ -1,1 +1,1 @@
-﻿# TODO: Add aggregation tests after implementation.
+# TODO: Add aggregation tests after implementation.

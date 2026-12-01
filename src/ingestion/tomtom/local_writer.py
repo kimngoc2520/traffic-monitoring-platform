@@ -1,1 +1,1 @@
-﻿# TODO: Local writer scaffold.
+# TODO: Local writer scaffold.

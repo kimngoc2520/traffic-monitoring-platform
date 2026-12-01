@@ -1,1 +1,6 @@
-﻿# TODO: Khai báo cấu hình TomTom.
+﻿# TomTom connection settings. The API key is read from the environment variable
+# named by api_key_env. The polling interval is app.polling_interval_seconds
+# in configs/app.yaml and is not repeated here.
+tomtom:
+  base_url: https://api.tomtom.com
+  api_key_env: TOMTOM_API_KEY

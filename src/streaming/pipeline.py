@@ -1,1 +1,1 @@
-﻿# TODO: Streaming pipeline scaffold.
+# TODO: Streaming pipeline scaffold.

@@ -1,1 +1,1 @@
-﻿# TODO: Add collector tests after implementation.
+# TODO: Add collector tests after implementation.
