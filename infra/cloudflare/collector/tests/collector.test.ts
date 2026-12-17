@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { collect } from '../src/scheduler';
+import config from '../src/generated-locations.json';
 import { paths } from '../src/storage/r2_writer';
 import { camera } from '../src/collectors/camera';
 import { weather } from '../src/collectors/weather';
@@ -21,6 +22,20 @@ function setup() {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe('collection', () => {
+  it('generates the four v2 location and camera mappings', () => {
+    expect(config.mapping_version).toBe('2');
+    const expected = [
+      ['loc-01', 'Tran_Quoc_Hoan_Hoang_Van_Thu', 10.8013067666529, 106.662268638611, '587c8183b807da0011e33d3f'],
+      ['loc-02', 'Cong_Truong_Dan_Chu_1', 10.777768, 106.682020, '5deb576d1dc17d7c5515acf9'],
+      ['loc-03', 'Hai_Ba_Trung_Tran_Quoc_Toan', 10.7899088890498, 106.689380407333, '6623e2e16f998a001b252233'],
+      ['loc-04', 'Nga_Tu_Thu_Duc_Le_Van_Viet', 10.8490751291612, 106.774283051491, '56df8159c062921100c143dc'],
+    ];
+    expect(config.locations.map(({location_id, name, latitude, longitude, camera_id}) =>
+      [location_id, name, latitude, longitude, camera_id])).toEqual(expected);
+    for (const location of config.locations) {
+      expect(location.camera_url).toBe(`https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=${location.camera_id}`);
+    }
+  });
   it('retains bytes, synchronizes slots, records failures and avoids duplicates', async () => {
     const {env, objects} = setup();
     const raw = '{ "current": {"time":"2026-01-01T00:00", "interval":900}, "utc_offset_seconds":0 }';
@@ -62,7 +77,7 @@ describe('collection', () => {
       const raw = objects.get(p.raw)!; const sidecar = objects.get(p.meta)!;
       expect(raw).toBeDefined(); expect(sidecar).toBeDefined();
       const metadata = JSON.parse(sidecar.body as string);
-      expect(metadata).toMatchObject({schema_version:'1.0', dataset_id:'test', location_id:result.location_id, mapping_version:'1', scheduled_ts:iso, source:result.source, data_mode:'real', raw_uri:`r2://traffic-raw/${p.raw}`, size_bytes:(raw.body as ArrayBuffer).byteLength});
+      expect(metadata).toMatchObject({schema_version:'1.0', dataset_id:'test', location_id:result.location_id, mapping_version:'2', scheduled_ts:iso, source:result.source, data_mode:'real', raw_uri:`r2://traffic-raw/${p.raw}`, size_bytes:(raw.body as ArrayBuffer).byteLength});
       expect(metadata.event_id).toBe(`test:${result.source}:${result.location_id}:${iso}`);
       expect(Number.isNaN(Date.parse(metadata.fetched_ts))).toBe(false);
       expect(metadata.event_ts).toBe(result.source === 'weather' ? iso : null);
@@ -89,8 +104,13 @@ describe('collection', () => {
     expect((await weather(loc)).eventTs).toBeNull();
   });
   it('honors cutoff and disabled sources', async () => {
-    const {env, objects} = setup(); env.COLLECTION_END = '2026-01-01T00:00:00Z';
-    expect(await collect(slot, env)).toEqual([]); expect(objects.size).toBe(0);
+    const {env, objects} = setup(); env.COLLECTION_END = '2027-01-31T17:00:00Z';
+    const cutoff = Date.parse(env.COLLECTION_END);
+    expect(await collect(cutoff, env)).toEqual([]); expect(objects.size).toBe(0);
+    expect(await collect(cutoff + 1, env)).toEqual([]); expect(objects.size).toBe(0);
+    env.ENABLE_TOMTOM = 'false'; env.ENABLE_WEATHER = 'false';
+    expect(await collect(cutoff - 1, env)).toHaveLength(12);
+    expect(objects.size).toBe(1);
   });
   it('aborts slow requests and bounds retries', async () => {
     vi.useFakeTimers();
