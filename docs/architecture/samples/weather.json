@@ -1,0 +1,1 @@
+{"current_units":{"time":"iso8601","interval":"seconds","temperature_2m":"°C","relative_humidity_2m":"%","precipitation":"mm","rain":"mm","weather_code":"wmo code","wind_speed_10m":"km/h"},"utc_offset_seconds":0,"current":{"time":"2026-01-01T00:00","interval":900,"temperature_2m":27,"relative_humidity_2m":80,"precipitation":0,"rain":0,"weather_code":0,"wind_speed_10m":5}}

@@ -1,28 +1,36 @@
-﻿# Four collection sites are required. Coordinates are not in the architecture
-# documents, so every site below is an explicit placeholder. Replace the null
-# coordinates before any collection run. Do not guess Ho Chi Minh City coordinates.
+# IDs are permanent: never assign an existing ID to a different place.
+# Camera mappings, road segments, directions and coordinates are candidates.
+mapping_version: '1'
 locations:
   - location_id: loc-01
-    name: PLACEHOLDER_LOCATION_1
-    latitude: null
-    longitude: null
-    coordinates_status: missing
-    notes: "Tọa độ chưa có trong tài liệu kiến trúc. Cần bổ sung trước khi thu thập."
+    name: Cau_Kenh_Te
+    latitude: 10.7523
+    longitude: 106.6972
+    coordinates_status: provided
+    notes: Candidate road segment and direction; camera mapping unverified.
+    camera_id: 63ae7669bfd3d90017e8f0d9
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=63ae7669bfd3d90017e8f0d9
   - location_id: loc-02
-    name: PLACEHOLDER_LOCATION_2
-    latitude: null
-    longitude: null
-    coordinates_status: missing
-    notes: "Tọa độ chưa có trong tài liệu kiến trúc. Cần bổ sung trước khi thu thập."
+    name: Nga_Tu_Thu_Duc
+    latitude: 10.8504
+    longitude: 106.7716
+    coordinates_status: provided
+    notes: Candidate road segment and direction; camera mapping unverified.
+    camera_id: 56df81d8c062921100c143de
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=56df81d8c062921100c143de
   - location_id: loc-03
-    name: PLACEHOLDER_LOCATION_3
-    latitude: null
-    longitude: null
-    coordinates_status: missing
-    notes: "Tọa độ chưa có trong tài liệu kiến trúc. Cần bổ sung trước khi thu thập."
+    name: Ly_Thuong_Kiet_3Thang2
+    latitude: 10.763875
+    longitude: 106.660007
+    coordinates_status: provided
+    notes: Candidate road segment and direction; camera mapping unverified.
+    camera_id: 63ae7af4bfd3d90017e8f32c
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=63ae7af4bfd3d90017e8f32c
   - location_id: loc-04
-    name: PLACEHOLDER_LOCATION_4
-    latitude: null
-    longitude: null
-    coordinates_status: missing
-    notes: "Tọa độ chưa có trong tài liệu kiến trúc. Cần bổ sung trước khi thu thập."
+    name: CMT8_Dien_Bien_Phu
+    latitude: 10.77676
+    longitude: 106.68371
+    coordinates_status: provided
+    notes: Candidate road segment and direction; camera mapping unverified.
+    camera_id: 5deb576d1dc17d7c5515acf2
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=5deb576d1dc17d7c5515acf2

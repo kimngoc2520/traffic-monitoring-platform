@@ -36,3 +36,11 @@ data/external/**
 **/tmp/
 models/**/*
 !models/**/.gitkeep
+
+# Cloudflare collector local state, dependencies and secrets
+**/node_modules/
+**/.wrangler/
+**/.dev.vars*
+!**/.dev.vars.example
+**/secrets/
+infra/cloudflare/collector/src/generated-locations.json
