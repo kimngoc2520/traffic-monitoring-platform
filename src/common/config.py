@@ -25,6 +25,14 @@ from src.common.constants import (
     MINIO_ENDPOINT_ENV,
     MINIO_SECRET_KEY_ENV,
     MINIO_SECURE_ENV,
+    R2_ENDPOINT_URL_ENV,
+    R2_ACCESS_KEY_ID_ENV,
+    R2_SECRET_ACCESS_KEY_ENV,
+    R2_BUCKET_NAME_ENV,
+    SAMPLE_RAW_BUCKET_NAME_ENV,
+    DATA_LAKE_BUCKET_NAME_ENV,
+    SAMPLE_DATA_LAKE_BUCKET_NAME_ENV,
+    DATASET_ENV_ENV,
     PLACEHOLDER_API_KEYS,
     POLL_INTERVAL_SECONDS,
     PREDICTION_HORIZONS_MINUTES,
@@ -92,7 +100,14 @@ class RuntimeEnv:
     spark_checkpoint_dir: str | None
     log_level: str
     config_dir: Path | None
-
+    # Cloudflare R2 (them vao)
+    r2_endpoint_url: str | None
+    r2_access_key_id: str | None
+    r2_secret_access_key: str | None
+    # Selected source and destination
+    raw_bucket_name: str
+    data_lake_bucket_name: str
+    dataset_env: str
 
 def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -180,7 +195,45 @@ def load_settings(
 def load_runtime_env(*, load_env_file: bool = True) -> RuntimeEnv:
     if load_env_file:
         _load_local_env()
+
     config_override = os.environ.get(CONFIG_DIR_ENV)
+
+    # Dataset environment
+    dataset_env = os.environ.get(DATASET_ENV_ENV, "sample").strip().lower()
+
+    if dataset_env not in {"sample", "real"}:
+        raise ConfigurationError(
+            "DATASET_ENV must be either 'sample' or 'real'."
+        )
+
+    # Read bucket names
+    real_raw_bucket = os.environ.get(
+        R2_BUCKET_NAME_ENV, "traffic-raw"
+    ).strip()
+
+    sample_raw_bucket = os.environ.get(
+        SAMPLE_RAW_BUCKET_NAME_ENV, "sample-raw"
+    ).strip()
+
+    real_data_lake_bucket = os.environ.get(
+        DATA_LAKE_BUCKET_NAME_ENV, "real-traffic"
+    ).strip()
+
+    sample_data_lake_bucket = os.environ.get(
+        SAMPLE_DATA_LAKE_BUCKET_NAME_ENV, "sample-traffic"
+    ).strip()
+
+    # Select source and destination
+    if dataset_env == "sample":
+        raw_bucket_name = sample_raw_bucket
+        data_lake_bucket_name = sample_data_lake_bucket
+    else:
+        raw_bucket_name = real_raw_bucket
+        data_lake_bucket_name = real_data_lake_bucket
+
+    if not raw_bucket_name or not data_lake_bucket_name:
+        raise ConfigurationError("R2 bucket names must not be empty.")
+
     return RuntimeEnv(
         kafka_bootstrap_servers=os.environ.get(
             KAFKA_BOOTSTRAP_SERVERS_ENV,
@@ -189,13 +242,32 @@ def load_runtime_env(*, load_env_file: bool = True) -> RuntimeEnv:
         minio_endpoint=_blank_to_none(os.environ.get(MINIO_ENDPOINT_ENV)),
         minio_access_key=_blank_to_none(os.environ.get(MINIO_ACCESS_KEY_ENV)),
         minio_secret_key=_blank_to_none(os.environ.get(MINIO_SECRET_KEY_ENV)),
-        minio_secure=_parse_bool(os.environ.get(MINIO_SECURE_ENV), default=False),
+        minio_secure=_parse_bool(
+            os.environ.get(MINIO_SECURE_ENV), default=False
+        ),
         elasticsearch_url=_blank_to_none(os.environ.get(ES_URL_ENV)),
-        spark_checkpoint_dir=_blank_to_none(os.environ.get(SPARK_CHECKPOINT_DIR_ENV)),
+        spark_checkpoint_dir=_blank_to_none(
+            os.environ.get(SPARK_CHECKPOINT_DIR_ENV)
+        ),
         log_level=os.environ.get(LOG_LEVEL_ENV, "INFO").upper(),
         config_dir=Path(config_override) if config_override else None,
-    )
 
+        # Cloudflare R2
+        r2_endpoint_url=_blank_to_none(
+            os.environ.get(R2_ENDPOINT_URL_ENV)
+        ),
+        r2_access_key_id=_blank_to_none(
+            os.environ.get(R2_ACCESS_KEY_ID_ENV)
+        ),
+        r2_secret_access_key=_blank_to_none(
+            os.environ.get(R2_SECRET_ACCESS_KEY_ENV)
+        ),
+
+        # Selected source and destination
+        raw_bucket_name=raw_bucket_name,
+        data_lake_bucket_name=data_lake_bucket_name,
+        dataset_env=dataset_env,
+    )
 
 def _load_local_env() -> None:
     env_path = project_root() / ".env"

@@ -9,7 +9,11 @@
 #   Elasticsearch client in the 8.17 line, matching elasticsearch:8.17.3
 #   MinIO and Kafka clients pinned against the image tags in docker-compose.yml
 
-PyYAML==6.0.2
+PyYAML==6.0.3
 python-dotenv==1.0.1
 pytest==8.3.4
 ruff==0.17.6
+
+# Cloudflare R2 (S3-compatible storage)
+boto3==1.42.16
+
