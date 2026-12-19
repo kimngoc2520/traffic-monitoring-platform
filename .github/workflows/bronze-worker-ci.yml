@@ -1,0 +1,23 @@
+name: bronze-worker-ci
+
+on:
+  push:
+    paths: ["bronze-worker/**", ".github/workflows/bronze-worker-ci.yml"]
+  pull_request:
+    paths: ["bronze-worker/**", ".github/workflows/bronze-worker-ci.yml"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bronze-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # switch to `npm ci` once package-lock.json is committed
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test

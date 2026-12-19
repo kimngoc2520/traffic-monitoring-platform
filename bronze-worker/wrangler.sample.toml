@@ -1,0 +1,30 @@
+name = "bronze-sample"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+account_id = "35fceaf9208690ea502ae84fa01a9e00"
+
+[vars]
+DATASET_ENV = "sample"
+RAW_BUCKET_NAME = "sample-raw"
+BRONZE_BUCKET_NAME = "sample-traffic"
+
+# Raw: Worker chỉ bọc bằng R2RawReader (không put/delete).
+[[r2_buckets]]
+binding = "RAW_BUCKET"
+bucket_name = "sample-raw"
+
+[[r2_buckets]]
+binding = "BRONZE_BUCKET"
+bucket_name = "sample-traffic"
+
+[[workflows]]
+name = "bronze-sample-workflow"
+binding = "BRONZE_WORKFLOW"
+class_name = "BronzeWorkflow"
+
+# Bật cron sau khi Sample đã xác minh:
+# [triggers]
+# crons = ["30 0 * * *"]
+
+# Secret MANUAL_TOKEN: đặt trong .dev.vars khi chạy local,
+# `npx wrangler secret put MANUAL_TOKEN -c wrangler.sample.toml` khi deploy.

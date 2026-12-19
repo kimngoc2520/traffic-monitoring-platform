@@ -1,0 +1,19 @@
+# Read-only audit of sample-raw. Run with:  npx wrangler dev -c wrangler.audit.toml
+# This file declares ONE binding, to sample-raw. Nothing else is reachable from this worker.
+# NOTE: a binding is not read-only by itself; the code only ever uses RawReader.
+name = "bronze-audit"
+main = "src/audit.ts"
+compatibility_date = "2026-12-19"
+account_id = "35fceaf9208690ea502ae84fa01a9e00"
+
+[vars]
+DATASET_ENV = "sample"
+RAW_BUCKET_NAME = "sample-raw"
+# Free plan allows few subrequests per invocation; raise only if your plan allows it.
+AUDIT_MAX_SUBREQUESTS = "45"
+
+[[r2_buckets]]
+binding = "RAW_BUCKET"
+bucket_name = "sample-raw"
+# Use the real bucket while running locally. Check the syntax against the docs of your Wrangler version.
+remote = true
