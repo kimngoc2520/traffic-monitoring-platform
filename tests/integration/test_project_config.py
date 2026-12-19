@@ -74,6 +74,7 @@ def test_env_example_values_are_visible_to_runtime(repo_root, monkeypatch) -> No
     assert runtime.log_level == "INFO"
     assert runtime.spark_checkpoint_dir is None
 
+
 def test_sample_dataset_selects_sample_buckets(monkeypatch) -> None:
     monkeypatch.setenv("DATASET_ENV", "sample")
     monkeypatch.setenv("R2_BUCKET_NAME", "traffic-raw")

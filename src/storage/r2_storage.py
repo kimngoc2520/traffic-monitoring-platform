@@ -1,4 +1,3 @@
-
 """Helper functions for reading and writing objects in Cloudflare R2."""
 
 from pathlib import Path
