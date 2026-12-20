@@ -1,0 +1,20 @@
+name = "traffic-raw-collector"
+main = "src/index.ts"
+compatibility_date = "2025-12-01"
+compatibility_flags = ["fetch_redirect_error"]
+workers_dev = false
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[r2_buckets]]
+binding = "TRAFFIC_BUCKET"
+bucket_name = "traffic-raw"
+
+[vars]
+DATASET_ID = "hcmc-traffic-v2"
+ENABLE_TOMTOM = "true"
+ENABLE_CAMERA = "true"
+ENABLE_WEATHER = "true"
+# Exclusive cutoff: 2027-02-01 00:00 Vietnam time (UTC+7).
+COLLECTION_END = "2027-01-31T17:00:00Z"

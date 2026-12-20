@@ -1,28 +1,36 @@
-﻿# Four collection sites are required. Coordinates are not in the architecture
-# documents, so every site below is an explicit placeholder. Replace the null
-# coordinates before any collection run. Do not guess Ho Chi Minh City coordinates.
+# Location IDs are scoped to dataset_id; v2 IDs differ from the v1 mapping.
+# Coordinates, camera views, road segments and directions require field verification.
+mapping_version: '2'
 locations:
   - location_id: loc-01
-    name: PLACEHOLDER_LOCATION_1
-    latitude: null
-    longitude: null
-    coordinates_status: missing
-    notes: "Tọa độ chưa có trong tài liệu kiến trúc. Cần bổ sung trước khi thu thập."
+    name: Tran_Quoc_Hoan_Hoang_Van_Thu
+    latitude: 10.8013067666529
+    longitude: 106.662268638611
+    coordinates_status: provided
+    notes: Candidate road segment and direction; camera mapping unverified.
+    camera_id: 587c8183b807da0011e33d3f
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=587c8183b807da0011e33d3f
   - location_id: loc-02
-    name: PLACEHOLDER_LOCATION_2
-    latitude: null
-    longitude: null
-    coordinates_status: missing
-    notes: "Tọa độ chưa có trong tài liệu kiến trúc. Cần bổ sung trước khi thu thập."
+    name: Cong_Truong_Dan_Chu_1
+    latitude: 10.777768
+    longitude: 106.682020
+    coordinates_status: provided
+    notes: Candidate road segment and direction; camera mapping unverified.
+    camera_id: 5deb576d1dc17d7c5515acf9
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=5deb576d1dc17d7c5515acf9
   - location_id: loc-03
-    name: PLACEHOLDER_LOCATION_3
-    latitude: null
-    longitude: null
-    coordinates_status: missing
-    notes: "Tọa độ chưa có trong tài liệu kiến trúc. Cần bổ sung trước khi thu thập."
+    name: Hai_Ba_Trung_Tran_Quoc_Toan
+    latitude: 10.7899088890498
+    longitude: 106.689380407333
+    coordinates_status: provided
+    notes: Candidate road segment and direction; camera mapping unverified.
+    camera_id: 6623e2e16f998a001b252233
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=6623e2e16f998a001b252233
   - location_id: loc-04
-    name: PLACEHOLDER_LOCATION_4
-    latitude: null
-    longitude: null
-    coordinates_status: missing
-    notes: "Tọa độ chưa có trong tài liệu kiến trúc. Cần bổ sung trước khi thu thập."
+    name: Nga_Tu_Thu_Duc_Le_Van_Viet
+    latitude: 10.8490751291612
+    longitude: 106.774283051491
+    coordinates_status: provided
+    notes: Candidate road segment and direction; camera mapping unverified.
+    camera_id: 56df8159c062921100c143dc
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=56df8159c062921100c143dc

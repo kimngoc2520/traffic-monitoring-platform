@@ -1,4 +1,4 @@
-﻿# Traffic Monitoring Platform
+# Traffic Monitoring Platform
 
 Hệ thống giám sát giao thông và dự đoán ùn tắc tại TP. Hồ Chí Minh. Đây là nền tảng chuẩn bị cho pipeline Big Data. Các module thu thập, xử lý streaming, phục vụ và học máy vẫn là skeleton, chưa chạy nghiệp vụ.
 
@@ -25,7 +25,7 @@ Track B (computer vision) là phần mở rộng tùy chọn. Track A không ph�
 - Spark checkpoint nằm trên Docker volume `spark_checkpoints`, không ghi vào MinIO.
 - MVP không thêm Airflow, PostgreSQL hoặc Cassandra.
 
-Tọa độ 4 địa điểm chưa có trong tài liệu. `configs/locations.yaml` dùng placeholder và cần được điền trước khi thu thập.
+Bốn location của dataset `hcmc-traffic-v2` nằm trong `configs/locations.yaml`; tọa độ TomTom, camera, hướng và đoạn đường cần xác minh thực tế. Cloud collector và hướng dẫn vận hành nằm tại `infra/cloudflare/collector/README.md`.
 
 ## Repository structure
 

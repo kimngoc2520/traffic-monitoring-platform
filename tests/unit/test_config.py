@@ -24,8 +24,13 @@ def test_repository_settings_match_architecture(
     assert settings.tomtom_api_key_env == "TOMTOM_API_KEY"
     assert settings.tomtom_base_url == "https://api.tomtom.com"
     assert len(settings.locations) == 4
-    assert all(location.coordinates_status == "missing" for location in settings.locations)
-    assert all(location.latitude is None for location in settings.locations)
+    assert all(location.coordinates_status == "provided" for location in settings.locations)
+    assert [(location.latitude, location.longitude) for location in settings.locations] == [
+        (10.8013067666529, 106.662268638611),
+        (10.777768, 106.682020),
+        (10.7899088890498, 106.689380407333),
+        (10.8490751291612, 106.774283051491),
+    ]
 
 
 def test_placeholder_api_key_is_rejected(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
