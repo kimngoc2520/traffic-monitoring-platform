@@ -1,36 +1,36 @@
-# IDs are permanent: never assign an existing ID to a different place.
-# Camera mappings, road segments, directions and coordinates are candidates.
-mapping_version: '1'
+# Location IDs are scoped to dataset_id; v2 IDs differ from the v1 mapping.
+# Coordinates, camera views, road segments and directions require field verification.
+mapping_version: '2'
 locations:
   - location_id: loc-01
-    name: Cau_Kenh_Te
-    latitude: 10.7523
-    longitude: 106.6972
+    name: Tran_Quoc_Hoan_Hoang_Van_Thu
+    latitude: 10.8013067666529
+    longitude: 106.662268638611
     coordinates_status: provided
     notes: Candidate road segment and direction; camera mapping unverified.
-    camera_id: 63ae7669bfd3d90017e8f0d9
-    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=63ae7669bfd3d90017e8f0d9
+    camera_id: 587c8183b807da0011e33d3f
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=587c8183b807da0011e33d3f
   - location_id: loc-02
-    name: Nga_Tu_Thu_Duc
-    latitude: 10.8504
-    longitude: 106.7716
+    name: Cong_Truong_Dan_Chu_1
+    latitude: 10.777768
+    longitude: 106.682020
     coordinates_status: provided
     notes: Candidate road segment and direction; camera mapping unverified.
-    camera_id: 56df81d8c062921100c143de
-    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=56df81d8c062921100c143de
+    camera_id: 5deb576d1dc17d7c5515acf9
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=5deb576d1dc17d7c5515acf9
   - location_id: loc-03
-    name: Ly_Thuong_Kiet_3Thang2
-    latitude: 10.763875
-    longitude: 106.660007
+    name: Hai_Ba_Trung_Tran_Quoc_Toan
+    latitude: 10.7899088890498
+    longitude: 106.689380407333
     coordinates_status: provided
     notes: Candidate road segment and direction; camera mapping unverified.
-    camera_id: 63ae7af4bfd3d90017e8f32c
-    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=63ae7af4bfd3d90017e8f32c
+    camera_id: 6623e2e16f998a001b252233
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=6623e2e16f998a001b252233
   - location_id: loc-04
-    name: CMT8_Dien_Bien_Phu
-    latitude: 10.77676
-    longitude: 106.68371
+    name: Nga_Tu_Thu_Duc_Le_Van_Viet
+    latitude: 10.8490751291612
+    longitude: 106.774283051491
     coordinates_status: provided
     notes: Candidate road segment and direction; camera mapping unverified.
-    camera_id: 5deb576d1dc17d7c5515acf2
-    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=5deb576d1dc17d7c5515acf2
+    camera_id: 56df8159c062921100c143dc
+    camera_url: https://giaothong.hochiminhcity.gov.vn/render/ImageHandler.ashx?id=56df8159c062921100c143dc

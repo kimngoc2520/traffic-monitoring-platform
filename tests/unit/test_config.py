@@ -26,10 +26,10 @@ def test_repository_settings_match_architecture(
     assert len(settings.locations) == 4
     assert all(location.coordinates_status == "provided" for location in settings.locations)
     assert [(location.latitude, location.longitude) for location in settings.locations] == [
-        (10.7523, 106.6972),
-        (10.8504, 106.7716),
-        (10.763875, 106.660007),
-        (10.77676, 106.68371),
+        (10.8013067666529, 106.662268638611),
+        (10.777768, 106.682020),
+        (10.7899088890498, 106.689380407333),
+        (10.8490751291612, 106.774283051491),
     ]
 
 

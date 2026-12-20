@@ -25,7 +25,7 @@ Track B (computer vision) là phần mở rộng tùy chọn. Track A không ph�
 - Spark checkpoint nằm trên Docker volume `spark_checkpoints`, không ghi vào MinIO.
 - MVP không thêm Airflow, PostgreSQL hoặc Cassandra.
 
-Bốn tọa độ tạm thời nằm trong `configs/locations.yaml`; camera, hướng và đoạn đường cần xác minh. Cloud collector và hướng dẫn vận hành nằm tại `infra/cloudflare/collector/README.md`. Các nguồn mặc định tắt.
+Bốn location của dataset `hcmc-traffic-v2` nằm trong `configs/locations.yaml`; tọa độ TomTom, camera, hướng và đoạn đường cần xác minh thực tế. Cloud collector và hướng dẫn vận hành nằm tại `infra/cloudflare/collector/README.md`.
 
 ## Repository structure
 
