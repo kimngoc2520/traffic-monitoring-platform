@@ -1,10 +1,26 @@
-﻿FROM apache/spark:3.5.5
+﻿
+FROM apache/spark:3.5.5
 
 USER root
 
-ENV PYTHONPATH=/opt/app \
+ENV SPARK_HOME=/opt/spark \
+    PYTHONPATH=/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip:/opt/app \
+    PATH=/opt/spark/bin:$PATH \
     SPARK_CHECKPOINT_DIR=/opt/spark/checkpoints \
     PYTHONDONTWRITEBYTECODE=1
+
+# Python dependency for reading Bronze objects from Cloudflare R2.
+# boto3 1.35.99 supports Python 3.8.
+RUN python3 -m pip install --no-cache-dir "boto3==1.35.99"
+
+# Hadoop S3A connector matching the Hadoop 3.3.4
+# bundled with Spark 3.5.5.
+RUN curl -fSL \
+    https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar \
+    -o /opt/spark/jars/hadoop-aws-3.3.4.jar \
+    && curl -fSL \
+    https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar \
+    -o /opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar
 
 RUN mkdir -p /opt/spark/checkpoints /opt/app \
     && chmod 1777 /opt/spark/checkpoints
@@ -12,7 +28,6 @@ RUN mkdir -p /opt/spark/checkpoints /opt/app \
 COPY src /opt/app/src
 COPY configs /opt/app/configs
 
-# The Spark image user is uid 185. Checkpoints stay on the mounted volume,
-# not in MinIO. The streaming job itself is a later task.
-USER 185
 WORKDIR /opt/app
+
+USER 185

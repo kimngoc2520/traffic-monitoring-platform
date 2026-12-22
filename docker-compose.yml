@@ -1,4 +1,5 @@
-﻿name: traffic-monitoring-platform
+﻿
+name: traffic-monitoring-platform
 
 networks:
   traffic:
@@ -48,15 +49,15 @@ services:
   # 2. MINIO - Data Lake
   # -------------------------
   minio:
-    image: minio/minio:RELEASE.2025-02-07T23-21-09Z
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
     container_name: traffic-minio
     command: server /data --console-address ":9001"
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "9010:9000"
+      - "9011:9001"
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-trafficadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set in .env}
     volumes:
       - minio_data:/data
     healthcheck:
@@ -64,7 +65,7 @@ services:
       interval: 15s
       timeout: 10s
       retries: 5
-      start_period: 15s
+      start_period: 20s
     mem_limit: 512m
     networks:
       - traffic
@@ -121,7 +122,6 @@ services:
 
   # -------------------------
   # 5. SPARK - Processing
-  # Checkpoints use spark_checkpoints, not MinIO.
   # -------------------------
   spark-master:
     image: apache/spark:3.5.5
@@ -134,7 +134,7 @@ services:
       SPARK_CHECKPOINT_DIR: /opt/spark/checkpoints
     ports:
       - "7077:7077"
-      - "8080:8080"
+      - "8082:8080"
     volumes:
       - spark_checkpoints:/opt/spark/checkpoints
     healthcheck:
@@ -177,8 +177,9 @@ services:
       - traffic
     restart: unless-stopped
 
-  # Application images exist, but the jobs are not implemented.
-  # Start them later with: docker compose --profile application up --build
+  # -------------------------
+  # 6. APPLICATION SERVICES
+  # -------------------------
   collector:
     profiles: ["application"]
     build:
@@ -198,6 +199,8 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      minio:
+        condition: service_healthy
     networks:
       - traffic
     restart: "no"
@@ -209,13 +212,25 @@ services:
       dockerfile: infra/docker/Dockerfile.spark
     image: traffic-monitoring-platform/spark-app:0.1.0
     container_name: traffic-spark-app
+    env_file:
+      - path: .env
+        required: false
     environment:
       SPARK_CHECKPOINT_DIR: /opt/spark/checkpoints
-      PYTHONPATH: /opt/app
+      SPARK_MASTER: spark://spark-master:7077
+      PYTHONPATH: /opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip:/opt/app
+      MINIO_ENDPOINT: minio:9000
     volumes:
       - spark_checkpoints:/opt/spark/checkpoints
-    entrypoint: ["python3", "-c"]
-    command: ["print('spark application image ready; streaming job is not implemented')"]
+    # Silver batch job:
+    # docker compose --profile application run --rm spark-app --source tomtom --date YYYY-MM-DD
+    # docker compose --profile application run --rm spark-app --source weather --date YYYY-MM-DD
+    entrypoint: ["python3", "-m", "src.streaming.silver"]
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
     networks:
       - traffic
     restart: "no"
@@ -240,8 +255,6 @@ services:
     networks:
       - traffic
     restart: "no"
-
-# Track B (infra/docker/Dockerfile.vision) is optional and is not a service here.
 
 volumes:
   kafka_data:
