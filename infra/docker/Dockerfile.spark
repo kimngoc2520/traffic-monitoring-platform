@@ -1,33 +1,46 @@
-﻿
-FROM apache/spark:3.5.5
+FROM python:3.12.3-slim-bookworm AS dependencies
 
-USER root
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    JAVA_HOME=/opt/java \
+    PYTHONPATH=/opt/app \
+    SPARK_LOCAL_IP=127.0.0.1 \
+    SPARK_CONNECTOR_JARS=/opt/connectors
 
-ENV SPARK_HOME=/opt/spark \
-    PYTHONPATH=/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip:/opt/app \
-    PATH=/opt/spark/bin:$PATH \
-    SPARK_CHECKPOINT_DIR=/opt/spark/checkpoints \
-    PYTHONDONTWRITEBYTECODE=1
-
-# Python dependency for reading Bronze objects from Cloudflare R2.
-# boto3 1.35.99 supports Python 3.8.
-RUN python3 -m pip install --no-cache-dir "boto3==1.35.99"
-
-# Hadoop S3A connector matching the Hadoop 3.3.4
-# bundled with Spark 3.5.5.
-RUN curl -fSL \
-    https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar \
-    -o /opt/spark/jars/hadoop-aws-3.3.4.jar \
-    && curl -fSL \
-    https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar \
-    -o /opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar
-
-RUN mkdir -p /opt/spark/checkpoints /opt/app \
-    && chmod 1777 /opt/spark/checkpoints
-
-COPY src /opt/app/src
-COPY configs /opt/app/configs
-
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless curl \
+    && ln -s "$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")" /opt/java \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/app
-
-USER 185
+COPY requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+# Versions match Spark 3.5.5 / Scala 2.12 / Hadoop 3.3.4. No runtime Maven access required.
+RUN mkdir /opt/connectors && \
+    for artifact in \
+      org/apache/spark/spark-sql-kafka-0-10_2.12/3.5.5/spark-sql-kafka-0-10_2.12-3.5.5.jar \
+      org/apache/spark/spark-token-provider-kafka-0-10_2.12/3.5.5/spark-token-provider-kafka-0-10_2.12-3.5.5.jar \
+      org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar \
+      org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar \
+      com/google/code/findbugs/jsr305/3.0.0/jsr305-3.0.0.jar \
+      org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar \
+      com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar; do \
+        curl --retry 3 -fsSL "https://repo.maven.apache.org/maven2/$artifact" -o "/opt/connectors/${artifact##*/}" || exit 1; \
+    done
+# Keep the same Phase 1 Python baseline in both build and runtime stages.
+FROM python:3.12.3-slim-bookworm
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    JAVA_HOME=/opt/java \
+    PYTHONPATH=/opt/app \
+    SPARK_LOCAL_IP=127.0.0.1 \
+    SPARK_CONNECTOR_JARS=/opt/connectors
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless procps \
+    && ln -s "$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")" /opt/java \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=dependencies /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
+COPY --from=dependencies /opt/connectors /opt/connectors
+WORKDIR /opt/app
+COPY src ./src
+COPY configs ./configs
+RUN useradd -m pipeline && chown -R pipeline:pipeline /opt/app
+USER pipeline
+ENTRYPOINT ["python", "-m", "src.streaming.silver"]

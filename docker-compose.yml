@@ -1,4 +1,4 @@
-﻿
+
 name: traffic-monitoring-platform
 
 networks:
@@ -31,7 +31,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_NUM_PARTITIONS: ${KAFKA_NUM_PARTITIONS:-1}
     volumes:
       - kafka_data:/tmp/kraft-combined-logs
     healthcheck:
@@ -206,31 +206,28 @@ services:
     restart: "no"
 
   spark-app:
-    profiles: ["application"]
+    profiles: ["silver"]
     build:
       context: .
       dockerfile: infra/docker/Dockerfile.spark
-    image: traffic-monitoring-platform/spark-app:0.1.0
-    container_name: traffic-spark-app
+    image: traffic-monitoring-platform/spark-app:phase2
     env_file:
       - path: .env
         required: false
     environment:
-      SPARK_CHECKPOINT_DIR: /opt/spark/checkpoints
-      SPARK_MASTER: spark://spark-master:7077
-      PYTHONPATH: /opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip:/opt/app
-      MINIO_ENDPOINT: minio:9000
-    volumes:
-      - spark_checkpoints:/opt/spark/checkpoints
-    # Silver batch job:
-    # docker compose --profile application run --rm spark-app --source tomtom --date YYYY-MM-DD
-    # docker compose --profile application run --rm spark-app --source weather --date YYYY-MM-DD
-    entrypoint: ["python3", "-m", "src.streaming.silver"]
+      DATASET_ENV: ${DATASET_ENV:-sample}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_NUM_PARTITIONS: ${KAFKA_NUM_PARTITIONS:-1}
+      KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
+      SPARK_MASTER: ${SPARK_MASTER:-local[2]}
+      SPARK_SHUFFLE_PARTITIONS: ${SPARK_SHUFFLE_PARTITIONS:-2}
+      MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-}
+      # Spark 3.5 binds its UI to SPARK_LOCAL_IP; local driver RPC stays on loopback.
+      SPARK_LOCAL_IP: 0.0.0.0
     depends_on:
-      spark-master:
+      kafka:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+    mem_limit: 2200m
     networks:
       - traffic
     restart: "no"

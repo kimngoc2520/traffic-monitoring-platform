@@ -1,4 +1,3 @@
-
 """Cloudflare R2 client using the S3-compatible API."""
 
 import boto3
@@ -19,15 +18,10 @@ def create_r2_client():
         "R2_SECRET_ACCESS_KEY": runtime.r2_secret_access_key,
     }
 
-    missing = [
-        name for name, value in required_settings.items()
-        if not value
-    ]
+    missing = [name for name, value in required_settings.items() if not value]
 
     if missing:
-        raise ValueError(
-            f"Missing required R2 settings: {', '.join(missing)}"
-        )
+        raise ValueError(f"Missing required R2 settings: {', '.join(missing)}")
 
     client = boto3.client(
         "s3",

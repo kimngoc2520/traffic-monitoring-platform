@@ -68,11 +68,12 @@ def test_env_example_values_are_visible_to_runtime(repo_root, monkeypatch) -> No
     monkeypatch.setenv("CONFIG_DIR", example["CONFIG_DIR"])
 
     runtime = load_runtime_env(load_env_file=False)
-    assert runtime.minio_endpoint == "localhost:9000"
+    assert runtime.minio_endpoint == example["MINIO_ENDPOINT"]
     assert runtime.minio_secure is False
     assert runtime.elasticsearch_url == "http://localhost:9200"
     assert runtime.log_level == "INFO"
     assert runtime.spark_checkpoint_dir is None
+
 
 def test_sample_dataset_selects_sample_buckets(monkeypatch) -> None:
     monkeypatch.setenv("DATASET_ENV", "sample")

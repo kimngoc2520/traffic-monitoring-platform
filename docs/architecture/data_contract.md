@@ -1,9 +1,33 @@
 # Phase 1 raw data contract (1.0)
 
-Join on `dataset_id`, `location_id`, `scheduled_ts`. All timestamps are ISO 8601 UTC. `scheduled_ts` is the Cron slot, `fetched_ts` is after the full download, and `event_ts` is the source observation time only when reliably available (Open-Meteo current.time with UTC offset 0); otherwise null. It is never fabricated. Mapping version changes whenever location or camera mapping changes. Never reuse a location ID for a different place; use a new dataset ID when starting a distinct collection campaign. IDs and object keys are deterministic for source/location/slot; a dataset ID must not change within one bucket/slot.
+Phase 2 team decision supersedes the earlier three-field join key. In each source table/environment,
+primary key, deduplication key and UTF-8 Kafka partition key are `event_id` (required, never fabricated).
+Composite join key: `data_mode`, `dataset_id`, `mapping_version`, `location_id`, `scheduled_ts`.
+`processing_run_id` tracks processing. Silver retains the five components; no string join_key column.
+`scheduled_ts` is preserved exactly: seconds need not be zero (e.g. `2026-12-20T10:20:18.000Z`).
+Coverage alone floors a temporary timestamp to the configured 10-minute slot; that slot is not a key.
+ All timestamps are ISO 8601 UTC. `scheduled_ts` is the Cron slot, `fetched_ts` is after the full download, and `event_ts` is the source observation time only when reliably available (Open-Meteo current.time with UTC offset 0); otherwise null. It is never fabricated. Mapping version changes whenever location or camera mapping changes. Never reuse a location ID for a different place; use a new dataset ID when starting a distinct collection campaign. IDs and object keys are deterministic for source/location/slot; a dataset ID must not change within one bucket/slot.
 
 Metadata sidecars contain `schema_version`, `event_id`, `dataset_id`, `location_id`, `mapping_version`, `scheduled_ts`, `event_ts`, `fetched_ts`, `source`, `data_mode` (`real`), `raw_uri`, `content_type`, and `size_bytes`. Camera also has `camera_id`, `image_uri` and `stale_indicator`. The raw URI uses `r2://traffic-raw/<key>`, an identifier, not a public URL. JSON bodies and JPEG bytes are unchanged from the provider. No speed ratio is calculated. The camera stale indicator is `unknown` unless Last-Modified is older than 20 minutes; this is a hint, not proof. JPEG signatures and size are checked, but image decoding and error-image detection are not exhaustive.
 
 Keys use UTC slot: `<source>/date=YYYY-MM-DD/<location_id>/HH-mm-ss.{json,jpg}` and matching `.meta.json`; manifests use `manifests/YYYY-MM-DDTHH-mm-ssZ.json`. Writes are conditional create-only for observations. Metadata is also stored atomically on the raw object for sidecar recovery on retry; if sidecar writing fails the result is a failure until retried. A retry can replace the manifest with its latest results; `duplicate` means an observation already existed. Manifests are not a transactional snapshot under overlapping invocations. Source failures never stop other jobs. Disabled sources appear as disabled. An expired or invalid cutoff stops all collection without a manifest.
 
 Examples in `samples/` are illustrative mock records, not actual observations.
+
+## Silver publication (Phase 2)
+
+TomTom and Weather use `silver/<source>/date=YYYY-MM-DD/part-*.snappy.parquet`
+and `_SUCCESS.json`. The marker has exactly source, date, batches (nonempty Kafka
+micro-batches), records (validated Parquet rows), images (0), bytes (Parquet bytes),
+publishedAt (UTC), processing_run_id and schema_version. It is created last, after
+all captured batches, global event_id deduplication, Parquet read-back, quality
+report and processing log. Legacy `_SUCCESS` remains readable with a warning.
+
+A logical query binds bucket/environment, source, UTC date, Bronze ETag+size,
+schema/processing version and configuration. Its R2 checkpoint contains immutable
+batch attempts plus receipts, output intent and publication evidence. Only paths
+in receipts are read. Retries reuse the topic and checkpoint; they never replace
+unknown published data. Missing coverage is reported separately from invalid or
+duplicate records and may indicate a partial day. Cross-micro-batch dedup occurs
+once across the fully captured day. Weather equality at different scheduled_ts is
+not duplication. is_raining is rain > 0; free_flow_speed NULL/0 gives NULL ratio.

@@ -1,4 +1,4 @@
-﻿# Non-secret application settings. Secrets belong in the environment (.env).
+# Non-secret application settings. Secrets belong in the environment (.env).
 app:
   name: traffic-monitoring-platform
   # Storage timestamps are UTC. Display conversion is a later concern.
@@ -19,10 +19,10 @@ app:
     default_level: INFO
 
 storage:
-  lake: minio
+  lake: r2
   serving: elasticsearch
-  # Spark Structured Streaming checkpoints use the Docker volume at
-  # SPARK_CHECKPOINT_DIR. They are not written to MinIO.
+  # Silver Phase 2 checkpoints live below silver/_metadata/processing_logs/checkpoints/
+  # in the R2 lake bucket selected by DATASET_ENV. Legacy services may still use MinIO.
   buckets:
     bronze: bronze
     silver: silver

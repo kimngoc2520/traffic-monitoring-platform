@@ -1,12 +1,5 @@
-# Foundation dependencies for Python 3.11.
-# Spark 3.5.5 (apache/spark:3.5.5) supports Python 3.8 and does not support 3.13.
-# The project target is 3.11, which stays inside that range. CI and the
-# application images use 3.11. Add clients for Kafka, MinIO and Elasticsearch only
-# when the module that imports them is implemented.
-#
-# Planned pins when those modules start:
-#   Elasticsearch client in the 8.17 line, matching elasticsearch:8.17.3
-#   Kafka client pinned against the image tag in docker-compose.yml
+# Shared dependencies for Python 3.11/3.12; Silver Docker baseline is 3.12.3.
+# Spark 3.5.5 uses Scala 2.12 and Hadoop 3.3.4. Java 17 is installed separately.
 
 PyYAML==6.0.3
 python-dotenv==1.0.1
@@ -16,6 +9,13 @@ ruff==0.17.6
 # Cloudflare R2 (S3-compatible storage)
 boto3==1.42.16
 
-# Silver batch job (Spark). Same version as apache/spark:3.5.5.
-# S3A for MinIO comes from the hadoop-aws jar that Spark downloads at start (spark.jars.packages).
+# Silver Structured Streaming. Docker preinstalls Kafka/Hadoop AWS connectors;
+# WSL can use Maven or SPARK_CONNECTOR_JARS. S3A reads/writes Cloudflare R2.
 pyspark==3.5.5
+
+# Shared Bronze -> Kafka producer (Kafka broker 3.9.1)
+kafka-python==2.2.15
+
+# Khám phá Silver Parquet trực tiếp từ R2 trong notebook
+pandas==2.2.3
+pyarrow==19.0.1

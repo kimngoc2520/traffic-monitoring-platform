@@ -1,247 +1,734 @@
-"""Silver batch job: Bronze on Cloudflare R2 -> Spark -> Silver on MinIO.
+"""Bronze R2 -> Kafka -> Spark Structured Streaming -> validated R2 Silver.
 
-Flow (each step is recorded in the processing log):
-  open_bronze -> skip check -> stage Bronze in MinIO (streamed, not held in RAM)
-  -> Spark transform -> reconcile counts -> quarantine + quality report
-  -> write Silver to staging -> validate staging -> publish (reversible swap) -> marker
+CLI defaults to discovery/dry-run. No Kafka or checkpoint writes in dry-run.
 """
+
 import argparse
+import ast
+import hashlib
+import json
 import os
+import platform
+import re
 import time
 import uuid
-from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from collections import Counter
+from dataclasses import asdict, dataclass
+from datetime import date, timedelta
+from pathlib import Path
 
-from pyspark.sql import SparkSession, functions as F
-from pyspark.sql.types import DoubleType, IntegerType, LongType
+from dotenv import load_dotenv
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 
-from src.streaming.common.bronze_reader import open_bronze
-from src.streaming.common.sink import Sink
+from src.streaming.bronze import cluster_info, ensure_topic, offsets, produce_bronze
+from src.streaming.common.bronze_reader import (
+    BronzeNotReady,
+    bucket_name,
+    discover_bronze,
+    open_bronze,
+    r2_client,
+)
+from src.streaming.common.keys import JOIN_KEY_PARTS
+from src.streaming.common.quality import coverage_stats, quality_stats, validate_output
+from src.streaming.common.sink import Sink, utc_now
+from src.streaming.kafka_source import capture_kafka
 from src.streaming.processors import tomtom_processor, weather_processor
 from src.streaming.schema.tomtom_schema import TOMTOM_SILVER_SCHEMA
 from src.streaming.schema.weather_schema import WEATHER_SILVER_SCHEMA
 
 SILVER_SCHEMA_VERSION = "1.0"
+PROCESSING_VERSION = "2.0"
 SOURCES = {
     "tomtom": (tomtom_processor.transform_tomtom, TOMTOM_SILVER_SCHEMA, tomtom_processor.WARNINGS),
-    "weather": (weather_processor.transform_weather, WEATHER_SILVER_SCHEMA, weather_processor.WARNINGS),
+    "weather": (
+        weather_processor.transform_weather,
+        WEATHER_SILVER_SCHEMA,
+        weather_processor.WARNINGS,
+    ),
 }
 
 
-def build_spark():
-    builder = (SparkSession.builder.appName("traffic-silver")
-               .config("spark.sql.session.timeZone", "UTC")
-               .config("spark.hadoop.mapreduce.fileoutputcommitter.marksuccessfuljobs", "false"))
-    if os.environ.get("SPARK_MASTER"):
-        builder = builder.master(os.environ["SPARK_MASTER"])
-    if not os.environ.get("SILVER_ROOT"):  # MinIO
-        secure = os.environ.get("MINIO_SECURE", "false").lower()
-        # 3.3.4 matches the Hadoop bundled with Spark 3.5.x
-        builder = builder.config(
-            "spark.jars",
-            "/opt/spark/jars/hadoop-aws-3.3.4.jar,"
-            "/opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar"
+@dataclass
+class PipelineConfig:
+    env: str = "sample"
+    bootstrap: str = "localhost:29092"
+    kafka_partitions: int = 1
+    replication: int = 1
+    spark_master: str = "local[2]"
+    shuffle_partitions: int = 2
+    max_offsets: int | None = None
+    output_files: int = 1
+
+    @classmethod
+    def from_env(cls, env=None):
+        config = cls(
+            env=env or os.getenv("DATASET_ENV", "sample"),
+            bootstrap=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"),
+            kafka_partitions=int(os.getenv("KAFKA_NUM_PARTITIONS", "1")),
+            replication=int(os.getenv("KAFKA_REPLICATION_FACTOR", "1")),
+            spark_master=os.getenv("SPARK_MASTER", "local[2]"),
+            shuffle_partitions=int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "2")),
+            max_offsets=int(os.environ["MAX_OFFSETS_PER_TRIGGER"])
+            if os.getenv("MAX_OFFSETS_PER_TRIGGER")
+            else None,
+            output_files=int(os.getenv("SILVER_OUTPUT_FILES", "1")),
         )
+        if (
+            config.env not in {"sample", "real"}
+            or min(
+                config.kafka_partitions,
+                config.replication,
+                config.shuffle_partitions,
+                config.output_files,
+            )
+            < 1
+        ):
+            raise ValueError("Invalid pipeline configuration")
+        if (
+            os.getenv("KAFKA_PARTITION_KEY", "event_id") != "event_id"
+            or os.getenv("SPARK_TRIGGER", "availableNow") != "availableNow"
+        ):
+            raise ValueError("Only event_id partition key and availableNow trigger are supported")
+        if config.max_offsets is not None and config.max_offsets < 1:
+            raise ValueError("MAX_OFFSETS_PER_TRIGGER must be positive")
+        return config
+
+
+def build_spark(config=None):
+    config = config or PipelineConfig.from_env()
+    started = time.perf_counter()
+    if config.spark_master.startswith("local"):
+        os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
+    builder = (
+        SparkSession.builder.master(config.spark_master)
+        .appName("traffic-silver")
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.shuffle.partitions", str(config.shuffle_partitions))
+        .config("spark.hadoop.mapreduce.fileoutputcommitter.marksuccessfuljobs", "false")
+        .config("spark.sql.parquet.compression.codec", "snappy")
+        .config("spark.ui.enabled", "true")
+        .config("spark.ui.port", "4040")
+    )
+    if config.spark_master.startswith("local") and os.getenv("SPARK_LOCAL_IP") == "0.0.0.0":
+        # Spark 3.5 also uses SPARK_LOCAL_IP for the UI listener. Docker exposes
+        # that listener while local driver/executor RPC stays on loopback.
+        builder = builder.config("spark.driver.host", "127.0.0.1").config(
+            "spark.driver.bindAddress", "127.0.0.1"
+        )
+    # SPARK_CONNECTOR_JARS is an optional comma-separated preinstalled JAR list.
+    # Docker preloads these; WSL can use Maven on first start.
+    jars = os.getenv("SPARK_CONNECTOR_JARS")
+    if jars:
+        if Path(jars).is_dir():
+            jars = ",".join(str(p) for p in sorted(Path(jars).glob("*.jar")))
+        builder = builder.config("spark.jars", jars)
+    else:
+        builder = builder.config(
+            "spark.jars.packages",
+            "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.5,org.apache.hadoop:hadoop-aws:3.3.4",
+        )
+    if not os.getenv("SILVER_ROOT"):
         for key, value in {
-            "endpoint": os.environ["MINIO_ENDPOINT"],
-            "access.key": os.environ["MINIO_ACCESS_KEY"],
-            "secret.key": os.environ["MINIO_SECRET_KEY"],
+            "endpoint": os.environ["R2_ENDPOINT_URL"],
+            "access.key": os.environ["R2_ACCESS_KEY_ID"],
+            "secret.key": os.environ["R2_SECRET_ACCESS_KEY"],
             "path.style.access": "true",
-            "connection.ssl.enabled": secure,
+            "endpoint.region": "auto",
         }.items():
             builder = builder.config(f"spark.hadoop.fs.s3a.{key}", value)
-    return builder.getOrCreate()
+    spark = builder.getOrCreate()
+    spark._silver_startup_seconds = time.perf_counter() - started
+    return spark
 
 
-def quality_stats(valid, schema, warnings):
-    """One aggregation pass over the Silver rows: completeness, plausibility, warnings."""
-    names = [f.name for f in schema.fields]
-    numeric = [f.name for f in schema.fields
-               if isinstance(f.dataType, (DoubleType, IntegerType, LongType))]
-    aggs = [F.count(F.when(F.col(n).isNull(), 1)).alias(f"null__{n}") for n in names]
-    aggs += [F.min(n).alias(f"min__{n}") for n in numeric]
-    aggs += [F.max(n).alias(f"max__{n}") for n in numeric]
-    aggs += [F.count(F.when(F.expr(e), 1)).alias(f"warn__{k}") for k, e in warnings.items()]
-    aggs += [F.count("*").alias("_rows"), F.countDistinct("event_id").alias("_distinct_ids")]
-    row = valid.agg(*aggs).first().asDict()
-    rows = row["_rows"] or 0
-    return {
-        "completeness": {n: {"null_count": row[f"null__{n}"],
-                             "null_rate": round(row[f"null__{n}"] / rows, 6) if rows else None}
-                         for n in names},
-        "plausibility_ranges": {n: {"min": row[f"min__{n}"], "max": row[f"max__{n}"]}
-                                for n in numeric},
-        "uniqueness": {"rows": rows, "distinct_event_ids": row["_distinct_ids"],
-                       "duplicate_event_ids_in_silver": rows - row["_distinct_ids"]},
-        "warnings": {k: row[f"warn__{k}"] for k in warnings},
-    }
+def make_sink(config, spark=None, client=None):
+    return Sink(spark, root=os.getenv("SILVER_ROOT"), client=client, bucket=bucket_name(config.env))
 
 
-def run_silver(spark, source, run_date, force=False):
+def query_identity(source, run_date, fingerprint, config, test_id=None):
+    if source not in SOURCES:
+        raise ValueError("No processor registered for source")
     date.fromisoformat(run_date)
+    if test_id and (config.env != "sample" or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", test_id)):
+        raise ValueError("Test IDs must be safe names in the sample environment")
+    identity_config = asdict(config)
+    # Host localhost and Docker kafka are aliases for the same configured broker.
+    # Network routing must not prevent a container from resuming a WSL workload.
+    identity_config.pop("bootstrap")
+    key = hashlib.sha256(
+        json.dumps(
+            [fingerprint, PROCESSING_VERSION, SILVER_SCHEMA_VERSION, identity_config],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()[:20]
+    parent = f"silver/_metadata/processing_logs/checkpoints/{source}"
+    if test_id:
+        parent += f"/tests/{test_id}"
+    parent += f"/date={run_date}"
+    base = f"{parent}/{key}"
+    out = f"{base}/published" if test_id else f"silver/{source}/date={run_date}"
+    topic_prefix = "test-" + test_id if test_id else config.env
+    topic = f"traffic-{topic_prefix}-{source}-{run_date.replace('-', '')}-{key}"
+    return base, out, f"{parent}/lock.json", topic
+
+
+def inspect_partition(sink, source, run_date, bronze, out=None):
+    out = out or f"silver/{source}/date={run_date}"
+    files, marker = sink.inventory(out), sink.read_json(f"{out}/_SUCCESS.json")
+    if marker:
+        if not files:
+            return {"state": "inconsistent", "reason": "marker_without_parquet"}
+        run = marker.get("processing_run_id")
+        log_dir = (
+            f"{out.rsplit(chr(47), 1)[0]}/logs"
+            if out.endswith("/published")
+            else f"silver/_metadata/processing_logs/{source}/date={run_date}"
+        )
+        logs = f"{log_dir}/run_{run}"
+        log = sink.read_json(logs + "_verification.json") or sink.read_json(logs + ".json")
+        if not log or not log.get("input_fingerprint"):
+            return {"state": "inconsistent", "reason": "missing_fingerprint_log"}
+        if log["input_fingerprint"] != bronze.fingerprint:
+            return {
+                "state": "changed_input",
+                "reason": "Bronze fingerprint changed; refusing overwrite",
+            }
+        if (
+            marker.get("source") != source
+            or marker.get("date") != run_date
+            or marker.get("schema_version") != SILVER_SCHEMA_VERSION
+        ):
+            return {"state": "inconsistent", "reason": "marker_identity_mismatch"}
+        if files != log.get("output_files") or sum(x["bytes"] for x in files) != marker.get(
+            "bytes"
+        ):
+            return {"state": "inconsistent", "reason": "output_inventory_mismatch"}
+        report_key = (
+            f"{out.rsplit(chr(47), 1)[0]}/quality_report.json"
+            if out.endswith("/published")
+            else f"silver/_metadata/quality_reports/{source}/date={run_date}/quality_report.json"
+        )
+        report = sink.read_json(report_key)
+        if not report or report.get("output_records") != marker.get("records"):
+            return {"state": "inconsistent", "reason": "missing_or_inconsistent_quality_report"}
+        if (
+            sink.read_json(f"silver/_metadata/schema/{source}_schema.json")
+            != SOURCES[source][1].jsonValue()
+        ):
+            return {"state": "inconsistent", "reason": "missing_or_different_schema"}
+        return {"state": "complete", "marker": marker}
+    if sink.head(f"{out}/_SUCCESS"):
+        return {"state": "legacy" if files else "inconsistent", "reason": "legacy_marker"}
+    return {"state": "incomplete" if files else "empty"}
+
+
+def prepare_day(
+    raw, source, run_date, mode, bronze_uri, run_id, processed_at, locations, interval=600
+):
+    """The one shared transformation entrypoint used by CLI, tests and notebook."""
     transform, schema, warnings = SOURCES[source]
-    data_mode = os.environ["DATA_MODE"]  # "sample" or "real"
-    root = os.environ.get("SILVER_ROOT") or f"s3a://{os.environ['MINIO_BUCKET']}"
-    sink = Sink(spark, root)
+    valid, invalid, duplicates = transform(raw, mode)
+    wrong_day = valid.filter(F.to_date("scheduled_ts") != F.lit(run_date).cast("date")).withColumn(
+        "_errors", F.array(F.lit("WRONG_UTC_DATE"))
+    )
+    valid = valid.filter(F.to_date("scheduled_ts") == F.lit(run_date).cast("date"))
+    invalid = invalid.unionByName(wrong_day)
+    from pyspark.sql import Window
 
-    run_id, started = str(uuid.uuid4()), time.time()
-    part = f"date={run_date}"
-    meta = "silver/_metadata"
-    out = f"silver/{source}/{part}"
-    staging = f"silver/_staging/{source}/{part}/run_id={run_id}"
-    bronze_stage_dir = f"silver/_staging/_bronze/{source}/{part}/run_id={run_id}"
-    backup = f"silver/_backup/{source}/{part}"
-    q_stage = f"silver/_staging/_quarantine/{source}/{part}/run_id={run_id}"
-    q_final = f"silver/_quarantine/{source}/{part}"
-    q_backup = f"silver/_backup/_quarantine/{source}/{part}"
-    q_failed = f"silver/_quarantine_failed/{source}/{part}/run_id={run_id}"
-    report_path = f"{meta}/quality_reports/{source}/{part}/quality_report.json"
-    report = None
-    marker = f"{out}/_SUCCESS.json"
-    checkpoint = f"{meta}/checkpoints/{source}/{part}.json"
-    log_dir = f"{meta}/processing_logs/{source}/{part}"
-    log = {"processing_run_id": run_id, "source": source, "date": run_date,
-           "data_mode": data_mode, "schema_version": SILVER_SCHEMA_VERSION,
-           "spark_application_id": spark.sparkContext.applicationId,
-           "started_at": datetime.now(timezone.utc).isoformat(), "steps": []}
+    keyed = valid.withColumn("_key_count", F.count("*").over(Window.partitionBy(*JOIN_KEY_PARTS)))
+    bad_keys = (
+        keyed.filter("_key_count > 1")
+        .drop("_key_count")
+        .withColumn("_errors", F.array(F.lit("COMPOSITE_KEY_CONFLICT")))
+    )
+    valid = keyed.filter("_key_count = 1").drop("_key_count")
+    invalid = (
+        invalid.unionByName(bad_keys)
+        .select("raw_json", "event_id", F.col("_errors").alias("quarantine_reason"))
+        .cache()
+    )
+    valid = (
+        valid.withColumn("bronze_uri", F.lit(bronze_uri))
+        .withColumn("processed_at", F.lit(processed_at).cast("timestamp"))
+        .withColumn("processing_run_id", F.lit(run_id))
+        .withColumn("schema_version", F.lit(SILVER_SCHEMA_VERSION))
+        .select(*[F.col(f.name).cast(f.dataType).alias(f.name) for f in schema])
+        .cache()
+    )
+    n, good, bad = raw.count(), valid.count(), invalid.count()
+    if n != good + bad + duplicates:
+        raise RuntimeError("Input/valid/quarantine/duplicate counts do not reconcile")
+    reasons = {
+        r.reason: r["count"]
+        for r in invalid.select(F.explode("quarantine_reason").alias("reason"))
+        .groupBy("reason")
+        .count()
+        .collect()
+    }
+    report = {
+        "input_records": n,
+        "valid_records": good,
+        "invalid_records": bad,
+        "duplicate_records": duplicates,
+        "output_records": good,
+        "validity_errors_by_reason": reasons,
+        "coverage": coverage_stats(valid, locations, interval),
+        **quality_stats(valid, schema, warnings),
+    }
+    return valid, invalid, report
 
-    @contextmanager
-    def step(name):
-        t0 = time.time()
+
+def location_config():
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    config_dir = Path(os.getenv("CONFIG_DIR", str(root / "configs")))
+    with (config_dir / "locations.yaml").open(encoding="utf-8-sig") as stream:
+        locations = [x["location_id"] for x in yaml.safe_load(stream)["locations"]]
+    with (config_dir / "app.yaml").open(encoding="utf-8-sig") as stream:
+        interval = yaml.safe_load(stream)["app"]["polling_interval_seconds"]
+    return locations, interval
+
+
+def legacy_batches(evidence_path, source, run_id, records):
+    """Read actual Phase 1 query progress; never infer historic batch count from files."""
+    if not evidence_path:
+        raise RuntimeError(
+            "Legacy migration requires --legacy-evidence containing actual query progress"
+        )
+    for line in Path(evidence_path).read_text().splitlines():
+        token = f"{source} stream finished "
+        if token not in line:
+            continue
+        value = ast.literal_eval(line.split(token, 1)[1])
+        if (
+            value.get("batchId") == 0
+            and value.get("numInputRows") == records
+            and any(run_id in entry.get("description", "") for entry in value.get("sources", []))
+        ):
+            return 1  # Evidence proves single nonempty batch 0 consumed the whole day.
+    raise RuntimeError("Cannot verify original legacy batch count from supplied evidence")
+
+
+def run_silver(
+    spark,
+    source,
+    run_date,
+    *,
+    config=None,
+    write=False,
+    client=None,
+    test_id=None,
+    failure_point=None,
+    legacy_evidence=None,
+    recover_lock_owner=None,
+):
+    config = config or PipelineConfig.from_env()
+    if failure_point and not test_id:
+        raise ValueError("Failure injection requires an isolated test_id")
+    client = client or r2_client()
+    sink = make_sink(config, spark, client)
+    started = time.perf_counter()
+    bronze = open_bronze(source, run_date, client, sink.bucket)
+    base, out, lock_key, topic = query_identity(
+        source, run_date, bronze.fingerprint, config, test_id
+    )
+    current = inspect_partition(sink, source, run_date, bronze, out)
+    if current["state"] in {"changed_input", "inconsistent"}:
+        raise RuntimeError(json.dumps(current))
+    if current["state"] == "complete":
+        return {
+            "source": source,
+            "date": run_date,
+            "status": "skipped",
+            "reason": "verified_unchanged",
+            "records": current["marker"]["records"],
+        }
+    if not write:
+        return {
+            "source": source,
+            "date": run_date,
+            "status": "planned",
+            "partition_state": current["state"],
+            "input_bytes": bronze.size,
+            "input_fingerprint": bronze.fingerprint,
+        }
+    if spark is None:
+        raise ValueError("A SparkSession is required for writes")
+    attempt = uuid.uuid4().hex
+    log_dir = f"silver/_metadata/processing_logs/{source}/date={run_date}"
+    if test_id:
+        log_dir = f"{base}/logs"
+
+    def inject(point):
+        if point == failure_point:
+            raise RuntimeError(f"Injected failure: {point}")
+
+    if recover_lock_owner:
+        sink.recover_lock(lock_key, recover_lock_owner)
+    with sink.lock(lock_key, attempt):
+        workload_key = f"{base}/workload.json"
+        workload = sink.read_json(workload_key)
+        if not workload:
+            if current["state"] == "incomplete":
+                raise RuntimeError("Unknown Parquet without marker/workload; refusing overwrite")
+            workload = {
+                "processing_run_id": uuid.uuid4().hex,
+                "input_fingerprint": bronze.fingerprint,
+                "source": source,
+                "date": run_date,
+                "env": config.env,
+                "created_at": utc_now(),
+                "config": asdict(config),
+            }
+            sink.write_json(workload_key, workload)
+        run_id = workload["processing_run_id"]
+        metrics = {
+            "input_bytes": bronze.size,
+            "r2_open_seconds": time.perf_counter() - started,
+            "spark_startup_seconds": getattr(spark, "_silver_startup_seconds", None),
+            "spark_master_actual": spark.sparkContext.master,
+            "spark_default_parallelism": spark.sparkContext.defaultParallelism,
+            "spark_shuffle_partitions_actual": int(spark.conf.get("spark.sql.shuffle.partitions")),
+            "runtime": {
+                "python": platform.python_version(),
+                "spark": spark.version,
+                "java": spark._jvm.java.lang.System.getProperty("java.version"),
+                "hadoop": spark._jvm.org.apache.hadoop.util.VersionInfo.getVersion(),
+            },
+        }
         try:
-            yield
-            log["steps"].append({"step": name, "status": "ok", "seconds": round(time.time() - t0, 2)})
+            produced = sink.read_json(f"{base}/produced.json")
+            if not produced:
+                topic_info = ensure_topic(
+                    config.bootstrap, topic, config.kafka_partitions, config.replication
+                )
+                start_key = f"{base}/start_offsets.json"
+                starts = sink.read_json(start_key)
+                if starts is None:
+                    starts = offsets(config.bootstrap, topic)
+                    sink.write_json(start_key, starts)
+                produced = {
+                    "topic_configuration": topic_info,
+                    **produce_bronze(bronze, config.bootstrap, topic),
+                    "topic": topic,
+                    "start_offsets": starts,
+                    "end_offsets": offsets(config.bootstrap, topic),
+                }
+                expected = bronze.marker.get("records")
+                if expected is not None and expected != produced["bronze_records"]:
+                    raise RuntimeError("Bronze marker records mismatch")
+                sink.write_json(f"{base}/produced.json", produced)
+            expected_cluster = produced.get("topic_configuration", {}).get("cluster_id")
+            if (
+                expected_cluster
+                and cluster_info(config.bootstrap).get("cluster_id") != expected_cluster
+            ):
+                raise RuntimeError("Kafka cluster changed for a checkpointed workload")
+            metrics.update(produced)
+            raw, capture = capture_kafka(
+                spark, sink, base, config.bootstrap, produced, config.max_offsets, inject
+            )
+            metrics.update(capture)
+            publication_key = f"{base}/publication.json"
+            publication = sink.read_json(publication_key)
+            if not publication:
+                intent_key = f"{base}/output_intent.json"
+                intent = sink.read_json(intent_key)
+                if not intent:
+                    t0 = time.perf_counter()
+                    locations, interval = location_config()
+                    valid, invalid, report = prepare_day(
+                        raw,
+                        source,
+                        run_date,
+                        config.env,
+                        bronze.uri,
+                        run_id,
+                        workload["created_at"],
+                        locations,
+                        interval,
+                    )
+                    metrics["processing_seconds"] = time.perf_counter() - t0
+                    report.update(
+                        source=source,
+                        date=run_date,
+                        data_mode=config.env,
+                        schema_version=SILVER_SCHEMA_VERSION,
+                        input_uri=bronze.uri,
+                        processing_run_id=run_id,
+                        bronze_records=produced["bronze_records"],
+                        input_fingerprint=bronze.fingerprint,
+                    )
+                    if report["invalid_records"]:
+                        sink.parquet(invalid, f"{base}/quarantine/{attempt}")
+                    if not report["valid_records"]:
+                        raise RuntimeError("No valid observations; see quarantine")
+                    staged = f"{base}/output_attempts/{attempt}"
+                    t0 = time.perf_counter()
+                    sink.parquet(valid, staged, config.output_files)
+                    metrics["parquet_write_seconds"] = time.perf_counter() - t0
+                    intent = {
+                        "files": sink.inventory(staged),
+                        "staged": staged,
+                        "report": report,
+                        "processing_run_id": run_id,
+                        "input_fingerprint": bronze.fingerprint,
+                        "metrics": metrics,
+                    }
+                    sink.write_json(intent_key, intent)
+                else:
+                    metrics.update(intent["metrics"])
+                inject("after_stage")
+                schema = SOURCES[source][1]
+                staged = spark.read.parquet(sink.path(intent["staged"]))
+                validate_output(staged, schema, source, run_date, bronze.uri, config.env, run_id)
+                names = {f["key"].rsplit("/", 1)[-1] for f in intent["files"]}
+                if (
+                    any(f["key"].rsplit("/", 1)[-1] not in names for f in sink.inventory(out))
+                    and current["state"] != "legacy"
+                ):
+                    raise RuntimeError("Unrecognized existing output files")
+                if current["state"] == "legacy":
+                    existing = spark.read.parquet(sink.path(out))
+                    records = validate_output(
+                        existing, schema, source, run_date, bronze.uri, config.env
+                    )
+                    lineage = existing.select("processing_run_id").distinct().collect()
+                    if len(lineage) != 1:
+                        raise RuntimeError("Legacy output has multiple processing runs")
+                    historic_run = lineage[0].processing_run_id
+                    historic_log = sink.read_json(f"{log_dir}/run_{historic_run}.json")
+                    if (
+                        not historic_log
+                        or historic_log.get("run_id", historic_log.get("processing_run_id"))
+                        != historic_run
+                    ):
+                        raise RuntimeError("Legacy lineage lacks verifiable processing log")
+                    compare = [
+                        c
+                        for c in schema.fieldNames()
+                        if c not in {"processing_run_id", "processed_at"}
+                    ]
+                    if (
+                        existing.select(compare).exceptAll(staged.select(compare)).limit(1).count()
+                        or staged.select(compare)
+                        .exceptAll(existing.select(compare))
+                        .limit(1)
+                        .count()
+                    ):
+                        raise RuntimeError("Legacy output differs from transformed current Bronze")
+                    batches = legacy_batches(legacy_evidence, source, historic_run, records)
+                    files = sink.inventory(out)
+                    log_key = f"{log_dir}/run_{historic_run}_verification.json"
+                    output_run = historic_run
+                else:
+                    files = sink.publish_files(intent["files"], out)
+                    inject("after_publish")
+                    t0 = time.perf_counter()
+                    readback = spark.read.parquet(*[sink.path(f["key"]) for f in files])
+                    records = validate_output(
+                        readback, schema, source, run_date, bronze.uri, config.env, run_id
+                    )
+                    metrics["readback_validation_seconds"] = time.perf_counter() - t0
+                    batches, output_run = capture["batches"], run_id
+                    log_key = f"{log_dir}/run_{run_id}.json"
+                metrics.update(
+                    output_bytes=sum(f["bytes"] for f in files),
+                    end_to_end_seconds=time.perf_counter() - started,
+                )
+                metrics["throughput_records_per_second"] = records / metrics["end_to_end_seconds"]
+                metrics["invalid_rate"] = (
+                    intent["report"]["invalid_records"] / intent["report"]["input_records"]
+                )
+                metrics["duplicate_rate"] = (
+                    intent["report"]["duplicate_records"] / intent["report"]["input_records"]
+                )
+                marker = {
+                    "source": source,
+                    "date": run_date,
+                    "batches": batches,
+                    "records": records,
+                    "images": 0,
+                    "bytes": metrics["output_bytes"],
+                    "publishedAt": utc_now(),
+                    "processing_run_id": output_run,
+                    "schema_version": SILVER_SCHEMA_VERSION,
+                }
+                publication = {
+                    "marker": marker,
+                    "report": intent["report"],
+                    "schema": schema.jsonValue(),
+                    "log_key": log_key,
+                    "legacy": current["state"] == "legacy",
+                    "log": {
+                        "source": source,
+                        "date": run_date,
+                        "data_mode": config.env,
+                        "schema_version": SILVER_SCHEMA_VERSION,
+                        "processing_run_id": output_run,
+                        "verification_run_id": run_id if current["state"] == "legacy" else None,
+                        "status": "verified",
+                        "input_fingerprint": bronze.fingerprint,
+                        "input_uri": bronze.uri,
+                        "output_files": files,
+                        "config": asdict(config),
+                        "metrics": metrics,
+                        "report": intent["report"],
+                    },
+                }
+                sink.write_json(publication_key, publication)
+            latest = open_bronze(source, run_date, client, sink.bucket)
+            if latest.fingerprint != bronze.fingerprint:
+                raise RuntimeError("Bronze changed during processing; refusing marker")
+            sink.verify_inventory(publication["log"]["output_files"])
+            sink.same_or_create(
+                f"silver/_metadata/schema/{source}_schema.json", publication["schema"]
+            )
+            report_key = (
+                f"silver/_metadata/quality_reports/{source}/date={run_date}/quality_report.json"
+            )
+            if test_id:
+                report_key = f"{base}/quality_report.json"
+            if not publication["legacy"]:
+                sink.same_or_create(report_key, publication["report"])
+            elif not sink.head(report_key):
+                raise RuntimeError("Legacy quality report missing")
+            sink.same_or_create(publication["log_key"], publication["log"])
+            inject("before_marker")
+            # A recovered publication can wait a long time before reaching here.
+            # Record the actual marker publication attempt, not intent creation.
+            publication["marker"]["publishedAt"] = utc_now()
+            sink.same_or_create(f"{out}/_SUCCESS.json", publication["marker"])
+            inject("after_marker")
+            return {
+                "source": source,
+                "date": run_date,
+                "status": "success",
+                **publication["marker"],
+                "metrics": publication["log"]["metrics"],
+            }
         except Exception as exc:
-            log["steps"].append({"step": name, "status": "failed",
-                                 "seconds": round(time.time() - t0, 2), "error": str(exc)[:300]})
+            # Failed evidence never replaces last good report/log. Avoid credentials in messages.
+            sink.write_json(
+                f"{log_dir}/run_{attempt}.json",
+                {
+                    "attempt_id": attempt,
+                    "processing_run_id": run_id,
+                    "status": "failed",
+                    "error_type": type(exc).__name__,
+                    "input_fingerprint": bronze.fingerprint,
+                    "failed_at": utc_now(),
+                    "config": asdict(config),
+                },
+            )
             raise
+        finally:
+            spark.catalog.clearCache()
 
-    def finish(status, **extra):
-        log.update(status=status, duration_seconds=round(time.time() - started, 2), **extra)
-        n = len([x for x in sink.list_names(log_dir) if x.startswith("run_")]) + 1
-        log["run_number"] = n
-        sink.write_json(f"{log_dir}/run_{n:03d}.json", log)
-        return log
 
+def select_days(args, client, bucket, source):
+    if args.all_dates:
+        return discover_bronze(client, bucket, source)
+    if args.date:
+        return [date.fromisoformat(args.date).isoformat()]
+    if not args.start_date or not args.end_date:
+        raise ValueError("Specify --date, both --start-date/--end-date, or --all-dates")
+    start, end = date.fromisoformat(args.start_date), date.fromisoformat(args.end_date)
+    if end < start:
+        raise ValueError("End date precedes start date")
+    return [(start + timedelta(days=n)).isoformat() for n in range((end - start).days + 1)]
+
+
+def main(argv=None):
+    load_dotenv()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", choices=[*SOURCES, "all"], required=True)
+    dates = parser.add_mutually_exclusive_group(required=True)
+    dates.add_argument("--date")
+    dates.add_argument("--start-date")
+    dates.add_argument("--all-dates", action="store_true")
+    parser.add_argument("--end-date")
+    parser.add_argument("--env", choices=["sample", "real"], default="sample")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--write", action="store_true")
+    parser.add_argument(
+        "--legacy-evidence",
+        help="Actual Phase 1 progress log; only required to migrate legacy output",
+    )
+    parser.add_argument(
+        "--recover-lock-owner",
+        help="Release a confirmed stopped writer's lock by its exact owner token",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        choices=range(4),
+        default=0,
+        help="Bounded retries per partition (0-3)",
+    )
+    args = parser.parse_args(argv)
+    if args.recover_lock_owner and not args.write:
+        parser.error(
+            "--recover-lock-owner requires --write and confirmation that the old process stopped"
+        )
+    if args.end_date and not args.start_date:
+        parser.error("--end-date requires --start-date")
+    config = PipelineConfig.from_env(args.env)
+    os.environ["DATASET_ENV"] = config.env
+    client, spark = r2_client(), None
+    results = []
     try:
-        with step("open_bronze"):
-            bronze = open_bronze(source, run_date)
-            log.update(input_uri=bronze.uri, input_fingerprint=bronze.fingerprint,
-                       input_size_bytes=bronze.size)
-
-        key = [bronze.fingerprint, SILVER_SCHEMA_VERSION, data_mode]
-        done, current = sink.read_json(checkpoint), sink.read_json(marker)
-        if (not force and done and done["key"] == key and current
-                and current.get("processing_run_id") == done.get("processing_run_id")):
-            return finish("skipped_unchanged")
-
-        with step("stage_bronze"):
-            copied = sink.put_stream(f"{bronze_stage_dir}/data.jsonl", bronze.chunks())
-            if copied != bronze.size:  # a cut-off stream must never look like a full day
-                raise RuntimeError(f"Bronze copy incomplete: {copied} of {bronze.size} bytes")
-            log["input_sha256"] = bronze.sha256
-
-        with step("transform"):
-            raw = (spark.read.text(sink.path(f"{bronze_stage_dir}/data.jsonl"))
-                   .withColumnRenamed("value", "raw_json")
-                   .filter(F.trim("raw_json") != "").cache())
-            input_records = raw.count()
-            valid, quarantine, duplicates = transform(raw, data_mode)
-            valid = (valid.withColumn("bronze_uri", F.lit(bronze.uri))
-                     .withColumn("processed_at", F.current_timestamp())
-                     .withColumn("processing_run_id", F.lit(run_id))
-                     .withColumn("schema_version", F.lit(SILVER_SCHEMA_VERSION))
-                     .select(*[F.col(f.name).cast(f.dataType).alias(f.name) for f in schema.fields])
-                     .cache())
-            quarantine = quarantine.select(
-                "raw_json", "event_id", F.col("_errors").alias("quarantine_reason"),
-                F.lit(bronze.uri).alias("bronze_uri"), F.lit(run_id).alias("processing_run_id"),
-                F.current_timestamp().alias("quarantined_at")).cache()
-            counts = {"input_records": input_records, "silver_records": valid.count(),
-                      "quarantined_records": quarantine.count(), "duplicates_removed": duplicates}
-            if input_records != sum(counts[k] for k in list(counts)[1:]):
-                raise RuntimeError(f"Row count does not reconcile: {counts}")
-
-        with step("quality_report"):
-            reasons = {r["reason"]: r["count"] for r in quarantine.select(
-                F.explode("quarantine_reason").alias("reason")).groupBy("reason").count().collect()}
-            report = {"processing_run_id": run_id, "source": source, "date": run_date,
-                      "data_mode": data_mode, "input_uri": bronze.uri, **counts,
-                      "validity_errors_by_reason": reasons}
-            if counts["silver_records"]:
-                report.update(quality_stats(valid, schema, warnings))
-            # Quarantine and report are only STAGED here. They replace the published ones
-            # after Silver itself is published, so a failed run cannot overwrite them.
-            sink.parquet(quarantine, q_stage)
-            if counts["silver_records"] == 0:
-                raise RuntimeError("No valid rows; existing Silver partition left untouched")
-
-        with step("write_staging"):
-            sink.parquet(valid, staging)
-
-        with step("validate_staging"):
-            check = spark.read.parquet(sink.path(staging))
-            if check.columns != [f.name for f in schema.fields]:
-                raise RuntimeError("Staging columns differ from the Silver schema")
-            if check.count() != counts["silver_records"]:
-                raise RuntimeError("Staging row count differs from the expected silver_records")
-
-        with step("publish"):
-            marker_body = {"status": "success", "source": source, "date": run_date,
-                           "processing_run_id": run_id, "schema_version": SILVER_SCHEMA_VERSION,
-                           "data_mode": data_mode, "bronze_uri": bronze.uri,
-                           "bronze_fingerprint": bronze.fingerprint, **counts,
-                           "completed_at": datetime.now(timezone.utc).isoformat()}
-            sink.publish(staging, out, backup, marker, marker_body)
-            # Silver is live from here on. The steps below are bookkeeping: if one fails
-            # the data is still correct and a rerun is safe, so it is recorded, not fatal.
-            try:
-                sink.publish(q_stage, q_final, q_backup, f"{q_final}/_SUCCESS.json",
-                             {"processing_run_id": run_id, "quarantined_records":
-                              counts["quarantined_records"]})
-                sink.write_json(report_path, report)
-                sink.write_json(f"{meta}/schema/{source}_schema.json", schema.jsonValue())
-                sink.write_json(checkpoint, {"key": key, "processing_run_id": run_id})
-                log["metadata_status"] = "ok"
-            except Exception as exc:
-                log["metadata_status"] = f"failed: {str(exc)[:200]}"
-        return finish("success", **counts)
-    except Exception as exc:
-        try:
-            # Keep this failed run's evidence apart from the last good run's artifacts.
-            if report is not None:
-                sink.write_json(f"{meta}/quality_reports/{source}/{part}/failed_run_{run_id}.json",
-                                {**report, "status": "failed", "error": str(exc)[:300]})
-            if sink.exists(q_stage):
-                sink.mkdirs(q_failed.rsplit("/", 1)[0])
-                sink.rename(q_stage, q_failed)
-        except Exception:
-            pass
-        try:
-            finish("failed", error=str(exc)[:500])
-        except Exception:
-            pass
-        raise
+        for source in SOURCES if args.source == "all" else [args.source]:
+            for day in select_days(args, client, bucket_name(config.env), source):
+                for retry in range(args.retries + 1):
+                    try:
+                        plan = run_silver(None, source, day, config=config, client=client)
+                        if args.write and plan["status"] == "planned":
+                            if spark is None:
+                                spark = build_spark(config)
+                            result = run_silver(
+                                spark,
+                                source,
+                                day,
+                                config=config,
+                                client=client,
+                                write=True,
+                                legacy_evidence=args.legacy_evidence,
+                                recover_lock_owner=args.recover_lock_owner if retry == 0 else None,
+                            )
+                        else:
+                            result = plan
+                    except BronzeNotReady:
+                        result = {
+                            "source": source,
+                            "date": day,
+                            "status": "skipped",
+                            "reason": "bronze_not_ready",
+                        }
+                    except Exception as exc:
+                        result = {
+                            "source": source,
+                            "date": day,
+                            "status": "failed",
+                            "error_type": type(exc).__name__,
+                            "reason": str(exc)
+                            if isinstance(exc, (RuntimeError, ValueError))
+                            else "See local diagnostics",
+                        }
+                    if result["status"] != "failed" or retry == args.retries:
+                        break
+                    time.sleep(min(2**retry, 5))
+                results.append(result)
+                print(json.dumps(result, default=str), flush=True)
     finally:
-        for rel in (staging, bronze_stage_dir, q_stage):
-            try:
-                sink.delete(rel, True)
-            except Exception:
-                pass
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--source", choices=SOURCES, required=True)
-    parser.add_argument("--date", required=True, help="UTC date, YYYY-MM-DD")
-    parser.add_argument("--force", action="store_true", help="reprocess unchanged input")
-    args = parser.parse_args()
-    spark = build_spark()
-    try:
-        print(run_silver(spark, args.source, args.date, args.force))
-    finally:
-        spark.stop()
+        if spark:
+            spark.stop()
+    print(json.dumps({"summary": dict(Counter(r["status"] for r in results))}), flush=True)
+    return 1 if any(r["status"] == "failed" for r in results) else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
