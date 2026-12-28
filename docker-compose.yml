@@ -232,6 +232,19 @@ services:
       - traffic
     restart: "no"
 
+  spark-vision:
+    extends:
+      service: spark-app
+    profiles: ["silver"]
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.camera
+    image: traffic-monitoring-platform/spark-vision:phase2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    mem_limit: 4g
+
   analytics:
     profiles: ["application"]
     build:

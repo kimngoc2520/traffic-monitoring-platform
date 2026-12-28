@@ -15,12 +15,14 @@ START ?=
 END ?=
 export SOURCE ENV UI_PORT KAFKA_TIMEOUT DATE START END
 
-.PHONY: help silver-build kafka-up kafka-stop silver-dry silver status logs
+.PHONY: help silver-build vision-build kafka-up kafka-stop silver-dry silver status logs
 
 help:
 	@printf '%s\n' \
 	  'make help                                      Danh sách lệnh (mặc định).' \
 	  'make silver-build                              Build riêng image spark-app.' \
+	  'make vision-build                              Build image camera (YOLO).' \
+	  'make silver DATE=2026-12-13 SOURCE=camera        Chỉ xử lý Camera (ghi lên R2).' \
 	  'make kafka-up                                  Giữ container/volume; chờ healthy.' \
 	  'make kafka-stop                                Dừng Kafka, giữ volume.' \
 	  'make silver-dry DATE=2026-12-17                 Xem kế hoạch một ngày; chỉ đọc R2.' \
@@ -38,6 +40,10 @@ help:
 silver-build:
 	@$(COMPOSE) --profile silver build spark-app
 
+# Image camera dựa trên image spark-app.
+vision-build: silver-build
+	@$(COMPOSE) --profile silver build spark-vision
+
 # Compose dùng healthcheck hiện có; không recreate hoặc xóa volume/topic/checkpoint.
 define validate_timeout
 [[ "$$KAFKA_TIMEOUT" =~ ^[1-9][0-9]{0,3}$$ ]] && (( KAFKA_TIMEOUT <= 3600 )) || \
@@ -53,7 +59,9 @@ kafka-stop:
 
 silver silver-dry:
 	@fail() { printf 'Lỗi: %s\n' "$$*" >&2; exit 2; }
-	[[ "$$SOURCE" =~ ^(all|tomtom|weather)$$ ]] || fail 'SOURCE phải là all, tomtom hoặc weather.'
+	[[ "$$SOURCE" =~ ^(all|tomtom|weather|camera)$$ ]] || fail 'SOURCE phải là all, tomtom, weather hoặc camera.'
+	service=spark-app; build=silver-build
+	[[ "$$SOURCE" != camera ]] || { service=spark-vision; build=vision-build; }
 	[[ "$$ENV" =~ ^(sample|real)$$ ]] || fail 'ENV phải là sample hoặc real.'
 	[[ "$$UI_PORT" =~ ^[0-9]{1,5}$$ ]] && (( 10#$$UI_PORT >= 1 && 10#$$UI_PORT <= 65535 )) || \
 	  fail 'UI_PORT phải là số từ 1 đến 65535.'
@@ -73,16 +81,16 @@ silver silver-dry:
 	done
 	[[ -z "$$START" || ! "$$START" > "$$END" ]] || fail 'END phải lớn hơn hoặc bằng START.'
 	time {
-	  image=$$($(COMPOSE) --profile silver config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["spark-app"]["image"])')
-	  [[ -n "$$image" ]] || fail 'Không tìm thấy cấu hình image spark-app.'
-	  $(DOCKER) image inspect "$$image" >/dev/null 2>&1 || fail 'Chưa có image spark-app; chạy make silver-build trước.'
+	  image=$$($(COMPOSE) --profile silver config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$$service")
+	  [[ -n "$$image" ]] || fail "Không tìm thấy cấu hình image $$service."
+	  $(DOCKER) image inspect "$$image" >/dev/null 2>&1 || fail "Chưa có image $$service; chạy make $$build trước."
 	  ports=(); mode=--dry-run
 	  if [[ "$@" == silver ]]; then
 	    $(KAFKA_UP)
 	    mode=--write; ports=(-p "127.0.0.1:$$UI_PORT:4040")
 	    printf 'Spark UI: http://localhost:%s (sẵn sàng sau khi SparkSession khởi động, trong thời gian job chạy).\n' "$$UI_PORT"
 	  fi
-	  $(COMPOSE) --profile silver run --rm --no-deps --pull never "$${ports[@]}" spark-app "$${args[@]}" "$$mode"
+	  $(COMPOSE) --profile silver run --rm --no-deps --pull never "$${ports[@]}" "$$service" "$${args[@]}" "$$mode"
 	}
 
 status:
