@@ -90,8 +90,12 @@ def test_camera_end_to_end(spark, tmp_path, monkeypatch):
     assert detections.count() == 4
     assert (out / "detections" / f"date={DAY}" / "_SUCCESS.json").exists()
     report = json.loads(
-        (tmp_path / "out/silver/_metadata/quality_reports/camera" / f"date={DAY}"
-         / "quality_report.json").read_text()
+        (
+            tmp_path
+            / "out/silver/_metadata/quality_reports/camera"
+            / f"date={DAY}"
+            / "quality_report.json"
+        ).read_text()
     )
     assert report["duplicate_records"] == 1
     assert report["validity_errors_by_reason"] == {"IMAGE_NOT_FOUND": 1}

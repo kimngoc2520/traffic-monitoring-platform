@@ -9,7 +9,7 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-S, D, I, T = StringType(), DoubleType(), IntegerType(), TimestampType()
+S, D, INT_TYPE, T = StringType(), DoubleType(), IntegerType(), TimestampType()
 
 
 def _schema(columns):
@@ -31,11 +31,11 @@ CAMERA_SILVER_SCHEMA = _schema(
         ("source", S, False),
         ("image_uri", S, False),
         ("stale_indicator", S, True),
-        ("car_count", I, False),
-        ("motorcycle_count", I, False),
-        ("bus_count", I, False),
-        ("truck_count", I, False),
-        ("total_vehicles", I, False),
+        ("car_count", INT_TYPE, False),
+        ("motorcycle_count", INT_TYPE, False),
+        ("bus_count", INT_TYPE, False),
+        ("truck_count", INT_TYPE, False),
+        ("total_vehicles", INT_TYPE, False),
         ("avg_confidence", D, True),
         ("raw_uri", S, True),
         ("bronze_uri", S, False),
@@ -48,7 +48,7 @@ CAMERA_SILVER_SCHEMA = _schema(
 DETECTION_SCHEMA = _schema(
     [
         ("detection_id", S, False),
-        ("class_id", I, False),
+        ("class_id", INT_TYPE, False),
         ("class_name", S, False),
         ("confidence", D, False),
         ("bbox_x1", D, False),
