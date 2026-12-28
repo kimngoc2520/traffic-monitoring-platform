@@ -268,3 +268,46 @@ Nếu một process đã bị hard kill, chỉ sau khi xác nhận nó đã dừ
 `--recover-lock-owner <owner-token>` cùng `--write` để nhả đúng lock cũ và resume.
 Không dùng flag này để vượt qua một writer còn hoạt động. CLI hỗ trợ
 `--retries 0..3` (mặc định 0) cho retry có giới hạn, giữ topic/query ổn định.
+
+### Gold traffic_base v1
+
+Gold dùng Spark Batch đọc Silver R2 qua S3A, FULL JOIN theo key Silver gốc,
+sau đó tạo lưới 10 phút theo ngày Việt Nam. Schema 47 cột và các quy tắc nằm
+trong `src/gold/schema.py` và `docs/architecture/data_contract.md`. Chạy
+`notebooks/silver_to_gold.ipynb` từng cell sau khi cấu hình R2; `LOCATION_ID` và
+`LIMIT` chỉ lọc preview, `TEST_WRITE` mặc định là False.
+
+```bash
+make gold-build
+make gold-dry DATE=2026-12-20 ENV=sample
+make gold DATE=2026-12-20 ENV=sample
+make gold START=2026-12-13 END=2026-12-23 ENV=sample
+```
+
+`gold-dry` chỉ đọc metadata để lập kế hoạch. Các lệnh dùng image Spark hiện có,
+không khởi động Kafka; Spark UI ở `localhost:4040` khi chạy job. Lưới dùng bốn
+location trong `configs/locations.yaml`, kể cả location thiếu cả hai nguồn.
+Job từ chối mapping_version hoặc location Silver không khớp cấu hình; khi không
+có record nào, cần xác định dataset identity trước khi tạo partition. Partition
+đã có marker hợp lệ không bị ghi đè; nếu input thay đổi, job báo cần xử lý lại.
+Lần ghi bị gián đoạn có thể để lại Parquet không có marker và sẽ bị từ chối
+ghi tiếp cho đến khi người vận hành xác minh và xử lý thủ công.
+
+Sample mặc định collection `[2026-12-13T00:00:00Z, 2026-12-23T00:00:00Z)`;
+Gold vẫn có 576 dòng/ngày, nhưng expected collection slots là 408 ngày 13/12 và
+168 ngày 23/12. Quality report phân biệt expected slots, observed slots và coverage.
+Ngày UTC ngoài collection được phép thiếu; partition trong collection vẫn phải có
+marker và Parquet hợp lệ. Để xử lý dataset khác (bắt buộc với `ENV=real`), truyền
+cả `GOLD_COLLECTION_START_UTC` và `GOLD_COLLECTION_END_UTC` theo ISO 8601 có múi
+giờ, căn mốc 10 phút; END là exclusive. Các biến này áp dụng cho dataset trong lần
+chạy, cần thay khi chuyển dataset; job từ chối áp dụng chung một khoảng collection
+cho nhiều dataset identity trong cùng ngày. Ví dụ:
+
+```bash
+make gold-dry START=2026-12-13 END=2026-12-23 ENV=sample
+make gold START=2026-12-13 END=2026-12-23 ENV=sample
+make gold DATE=2026-12-20 ENV=real GOLD_COLLECTION_START_UTC=2026-12-01T00:00:00Z GOLD_COLLECTION_END_UTC=2027-01-01T00:00:00Z
+```
+
+Notebook mặc định `TEST_WRITE=False`. Section Explore đọc Gold đã publish độc lập
+với cell ghi; sửa `GOLD_DATE`, `LOCATION_ID`, `LIMIT` để kiểm tra partition.

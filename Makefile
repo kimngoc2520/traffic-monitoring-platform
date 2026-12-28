@@ -14,6 +14,7 @@ DATE ?=
 START ?=
 END ?=
 export SOURCE ENV UI_PORT KAFKA_TIMEOUT DATE START END
+export GOLD_COLLECTION_START_UTC GOLD_COLLECTION_END_UTC
 
 .PHONY: help silver-build kafka-up kafka-stop silver-dry silver status logs
 
@@ -21,6 +22,9 @@ help:
 	@printf '%s\n' \
 	  'make help                                      Danh sách lệnh (mặc định).' \
 	  'make silver-build                              Build riêng image spark-app.' \
+	  'make gold-build                                Build image Spark dùng chung.' \
+	  'make gold-dry DATE=2026-12-20                   Kiểm tra kế hoạch Gold.' \
+	  'make gold DATE=2026-12-20                       Xử lý Gold theo ngày Việt Nam.' \
 	  'make kafka-up                                  Giữ container/volume; chờ healthy.' \
 	  'make kafka-stop                                Dừng Kafka, giữ volume.' \
 	  'make silver-dry DATE=2026-12-17                 Xem kế hoạch một ngày; chỉ đọc R2.' \
@@ -90,3 +94,33 @@ status:
 
 logs:
 	@$(COMPOSE) logs --follow --tail 100 kafka
+
+.PHONY: gold-build gold-dry gold
+
+gold-build:
+	@$(COMPOSE) --profile silver build spark-app
+
+gold gold-dry:
+	@fail() { printf 'Lỗi: %s\n' "$$*" >&2; exit 2; }
+	[[ "$$ENV" =~ ^(sample|real)$$ ]] || fail 'ENV phải là sample hoặc real.'
+	[[ "$$UI_PORT" =~ ^[0-9]{1,5}$$ ]] && (( 10#$$UI_PORT >= 1 && 10#$$UI_PORT <= 65535 )) || fail 'UI_PORT không hợp lệ.'
+	args=(--env "$$ENV")
+	if [[ -n "$$DATE" && -z "$$START" && -z "$$END" ]]; then
+	  dates=("$$DATE"); args+=(--date "$$DATE")
+	elif [[ -z "$$DATE" && -n "$$START" && -n "$$END" ]]; then
+	  dates=("$$START" "$$END"); args+=(--start-date "$$START" --end-date "$$END")
+	else
+	  fail 'Chọn DATE hoặc cả START và END.'
+	fi
+	for day in "$${dates[@]}"; do
+	  [[ "$$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$$ && "$$(LC_ALL=C date -u -d "$$day" +%F 2>/dev/null)" == "$$day" ]] || fail "Ngày không hợp lệ: $$day"
+	done
+	[[ -z "$$START" || ! "$$START" > "$$END" ]] || fail 'END trước START.'
+	mode=(); ports=(); collection_env=()
+	for name in GOLD_COLLECTION_START_UTC GOLD_COLLECTION_END_UTC; do
+	  if [[ -n "$${!name:-}" ]]; then collection_env+=(-e "$$name"); fi
+	done
+	if [[ "$@" == gold ]]; then
+	  mode=(--write); ports=(-p "127.0.0.1:$$UI_PORT:4040")
+	fi
+	$(COMPOSE) --profile silver run --rm --no-deps --pull never "$${ports[@]}" "$${collection_env[@]}" --entrypoint python spark-app -m src.gold.traffic_base "$${args[@]}" "$${mode[@]}"

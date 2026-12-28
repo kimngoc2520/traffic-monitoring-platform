@@ -31,3 +31,30 @@ unknown published data. Missing coverage is reported separately from invalid or
 duplicate records and may indicate a partial day. Cross-micro-batch dedup occurs
 once across the fully captured day. Weather equality at different scheduled_ts is
 not duplication. is_raining is rain > 0; free_flow_speed NULL/0 gives NULL ratio.
+
+## Gold traffic_base v1
+
+Gold uses a Vietnam local-date partition: `gold/traffic_base/date=YYYY-MM-DD/`.
+Silver UTC partitions intersecting the local day are required for **both** sources,
+including their `_SUCCESS.json` and Parquet inventory. The five-field Silver key is
+joined exactly with a FULL OUTER JOIN; `scheduled_ts` remains UTC and unchanged.
+`time_slot` is the UTC timestamp floored to ten minutes. Multiple observations for
+one `(data_mode, dataset_id, mapping_version, location_id, time_slot)` are errors.
+The Gold primary key is that five-field tuple with `time_slot`; a 144-slot grid is
+required for each of the four locations configured in `configs/locations.yaml` and
+each dataset identity observed in the day, including entirely missing locations.
+Reject inputs with a different mapping version or an unknown location; current
+configuration must not be applied to a different historical mapping. Missing source
+values are null, never zero.
+
+The canonical ordered 47-field schema, types, and logical nullability are in
+`src/gold/schema.py`. `local_ts` is TIMESTAMP_NTZ in Asia/Ho_Chi_Minh and
+`local_date` comes from it; `processed_at` and `time_slot` are UTC timestamps.
+TomTom `confidence` becomes `traffic_confidence`; `speed_ratio` comes from Silver;
+`speed_difference = free_flow_speed - current_speed`; `travel_time_ratio` divides
+current by free-flow travel time only when the denominator is positive. Weather
+observation age is `fetched_ts - current_time` in seconds. Speeds are km/h, travel
+times and observation age seconds, temperature °C, humidity %, precipitation and
+rain mm. Source event IDs and Gold processing identifiers provide lineage. Camera
+fields and `is_construction` are typed null until verified; `camera_missing=true`.
+No lag, rolling, calendar-hour or prediction features belong to v1.
