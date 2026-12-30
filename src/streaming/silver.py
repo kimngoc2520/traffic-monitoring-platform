@@ -29,11 +29,12 @@ from src.streaming.common.bronze_reader import (
     open_bronze,
     r2_client,
 )
-from src.streaming.common.keys import JOIN_KEY_PARTS
+from src.streaming.common.keys import JOIN_KEY_PARTS, SOURCE_KEY_PARTS
 from src.streaming.common.quality import coverage_stats, quality_stats, validate_output
 from src.streaming.common.sink import Sink, utc_now
 from src.streaming.kafka_source import capture_kafka
-from src.streaming.processors import tomtom_processor, weather_processor
+from src.streaming.processors import camera_processor, tomtom_processor, weather_processor
+from src.streaming.schema.camera_schema import CAMERA_SILVER_SCHEMA
 from src.streaming.schema.tomtom_schema import TOMTOM_SILVER_SCHEMA
 from src.streaming.schema.weather_schema import WEATHER_SILVER_SCHEMA
 
@@ -46,7 +47,25 @@ SOURCES = {
         WEATHER_SILVER_SCHEMA,
         weather_processor.WARNINGS,
     ),
+    "camera": (
+        camera_processor.transform_camera,
+        CAMERA_SILVER_SCHEMA,
+        camera_processor.WARNINGS,
+    ),
 }
+# "all" leaves camera out: it needs the vision dependencies (run --source camera).
+DEFAULT_SOURCES = ["tomtom", "weather"]
+
+
+def table_path(source, run_date):
+    name = "camera/metadata" if source == "camera" else source
+    return f"silver/{name}/date={run_date}"
+
+
+def detections_path(out):
+    if out.endswith("/published"):
+        return f"{out}_detections"
+    return out.replace("camera/metadata", "camera/detections")
 
 
 @dataclass
@@ -156,25 +175,23 @@ def query_identity(source, run_date, fingerprint, config, test_id=None):
     # Host localhost and Docker kafka are aliases for the same configured broker.
     # Network routing must not prevent a container from resuming a WSL workload.
     identity_config.pop("bootstrap")
-    key = hashlib.sha256(
-        json.dumps(
-            [fingerprint, PROCESSING_VERSION, SILVER_SCHEMA_VERSION, identity_config],
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()[:20]
+    identity = [fingerprint, PROCESSING_VERSION, SILVER_SCHEMA_VERSION, identity_config]
+    if source == "camera":
+        identity.append(camera_processor.model_settings())
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
     parent = f"silver/_metadata/processing_logs/checkpoints/{source}"
     if test_id:
         parent += f"/tests/{test_id}"
     parent += f"/date={run_date}"
     base = f"{parent}/{key}"
-    out = f"{base}/published" if test_id else f"silver/{source}/date={run_date}"
+    out = f"{base}/published" if test_id else table_path(source, run_date)
     topic_prefix = "test-" + test_id if test_id else config.env
     topic = f"traffic-{topic_prefix}-{source}-{run_date.replace('-', '')}-{key}"
     return base, out, f"{parent}/lock.json", topic
 
 
 def inspect_partition(sink, source, run_date, bronze, out=None):
-    out = out or f"silver/{source}/date={run_date}"
+    out = out or table_path(source, run_date)
     files, marker = sink.inventory(out), sink.read_json(f"{out}/_SUCCESS.json")
     if marker:
         if not files:
@@ -204,6 +221,10 @@ def inspect_partition(sink, source, run_date, bronze, out=None):
             "bytes"
         ):
             return {"state": "inconsistent", "reason": "output_inventory_mismatch"}
+        if source == "camera" and sink.inventory(detections_path(out)) != log.get(
+            "detection_files"
+        ):
+            return {"state": "inconsistent", "reason": "detections_inventory_mismatch"}
         report_key = (
             f"{out.rsplit(chr(47), 1)[0]}/quality_report.json"
             if out.endswith("/published")
@@ -224,7 +245,16 @@ def inspect_partition(sink, source, run_date, bronze, out=None):
 
 
 def prepare_day(
-    raw, source, run_date, mode, bronze_uri, run_id, processed_at, locations, interval=600
+    raw,
+    source,
+    run_date,
+    mode,
+    bronze_uri,
+    run_id,
+    processed_at,
+    locations,
+    interval=600,
+    extras=None,
 ):
     """The one shared transformation entrypoint used by CLI, tests and notebook."""
     transform, schema, warnings = SOURCES[source]
@@ -236,18 +266,21 @@ def prepare_day(
     invalid = invalid.unionByName(wrong_day)
     from pyspark.sql import Window
 
-    keyed = valid.withColumn("_key_count", F.count("*").over(Window.partitionBy(*JOIN_KEY_PARTS)))
+    key_parts = SOURCE_KEY_PARTS.get(source, JOIN_KEY_PARTS)
+    keyed = valid.withColumn("_key_count", F.count("*").over(Window.partitionBy(*key_parts)))
     bad_keys = (
         keyed.filter("_key_count > 1")
         .drop("_key_count")
         .withColumn("_errors", F.array(F.lit("COMPOSITE_KEY_CONFLICT")))
     )
     valid = keyed.filter("_key_count = 1").drop("_key_count")
-    invalid = (
-        invalid.unionByName(bad_keys)
-        .select("raw_json", "event_id", F.col("_errors").alias("quarantine_reason"))
-        .cache()
-    )
+    invalid = invalid.unionByName(bad_keys).select("raw_json", "event_id", "_errors")
+    enriched = None
+    if source == "camera":
+        valid, image_failures = camera_processor.enrich_camera(valid)
+        enriched = valid
+        invalid = invalid.unionByName(image_failures.select("raw_json", "event_id", "_errors"))
+    invalid = invalid.withColumnRenamed("_errors", "quarantine_reason").cache()
     valid = (
         valid.withColumn("bronze_uri", F.lit(bronze_uri))
         .withColumn("processed_at", F.lit(processed_at).cast("timestamp"))
@@ -276,6 +309,10 @@ def prepare_day(
         "coverage": coverage_stats(valid, locations, interval),
         **quality_stats(valid, schema, warnings),
     }
+    if enriched is not None and extras is not None:
+        extras["detections"] = camera_processor.detections_table(
+            valid, enriched, run_id, processed_at
+        )
     return valid, invalid, report
 
 
@@ -439,6 +476,7 @@ def run_silver(
                 if not intent:
                     t0 = time.perf_counter()
                     locations, interval = location_config()
+                    extras = {}
                     valid, invalid, report = prepare_day(
                         raw,
                         source,
@@ -449,6 +487,7 @@ def run_silver(
                         workload["created_at"],
                         locations,
                         interval,
+                        extras,
                     )
                     metrics["processing_seconds"] = time.perf_counter() - t0
                     report.update(
@@ -477,6 +516,13 @@ def run_silver(
                         "input_fingerprint": bronze.fingerprint,
                         "metrics": metrics,
                     }
+                    if source == "camera":
+                        det_staged = f"{base}/detection_attempts/{attempt}"
+                        sink.parquet(extras["detections"], det_staged, config.output_files)
+                        intent["detections"] = {
+                            "staged": det_staged,
+                            "files": sink.inventory(det_staged),
+                        }
                     sink.write_json(intent_key, intent)
                 else:
                     metrics.update(intent["metrics"])
@@ -556,6 +602,19 @@ def run_silver(
                     "processing_run_id": output_run,
                     "schema_version": SILVER_SCHEMA_VERSION,
                 }
+                detection_files = None
+                if source == "camera":
+                    marker["images"] = records
+                    det_out = detections_path(out)
+                    detection_files = sink.publish_files(intent["detections"]["files"], det_out)
+                    boxes = spark.read.parquet(*[sink.path(f["key"]) for f in detection_files])
+                    expected = (
+                        spark.read.parquet(*[sink.path(f["key"]) for f in files])
+                        .agg(F.sum("total_vehicles"))
+                        .first()[0]
+                    )
+                    if boxes.count() != expected:
+                        raise RuntimeError("Camera detections do not match vehicle counts")
                 publication = {
                     "marker": marker,
                     "report": intent["report"],
@@ -573,6 +632,7 @@ def run_silver(
                         "input_fingerprint": bronze.fingerprint,
                         "input_uri": bronze.uri,
                         "output_files": files,
+                        **({"detection_files": detection_files} if detection_files else {}),
                         "config": asdict(config),
                         "metrics": metrics,
                         "report": intent["report"],
@@ -583,6 +643,7 @@ def run_silver(
             if latest.fingerprint != bronze.fingerprint:
                 raise RuntimeError("Bronze changed during processing; refusing marker")
             sink.verify_inventory(publication["log"]["output_files"])
+            sink.verify_inventory(publication["log"].get("detection_files", []))
             sink.same_or_create(
                 f"silver/_metadata/schema/{source}_schema.json", publication["schema"]
             )
@@ -600,6 +661,8 @@ def run_silver(
             # A recovered publication can wait a long time before reaching here.
             # Record the actual marker publication attempt, not intent creation.
             publication["marker"]["publishedAt"] = utc_now()
+            if source == "camera":
+                sink.same_or_create(f"{detections_path(out)}/_SUCCESS.json", publication["marker"])
             sink.same_or_create(f"{out}/_SUCCESS.json", publication["marker"])
             inject("after_marker")
             return {
@@ -681,7 +744,7 @@ def main(argv=None):
     client, spark = r2_client(), None
     results = []
     try:
-        for source in SOURCES if args.source == "all" else [args.source]:
+        for source in DEFAULT_SOURCES if args.source == "all" else [args.source]:
             for day in select_days(args, client, bucket_name(config.env), source):
                 for retry in range(args.retries + 1):
                     try:

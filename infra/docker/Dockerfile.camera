@@ -1,0 +1,11 @@
+# Camera image: the Silver image plus CPU-only YOLO. Build spark-app first.
+FROM traffic-monitoring-platform/spark-app:phase2
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir torch==2.8.0 torchvision==0.23.0 \
+      --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir ultralytics==8.4.100
+USER pipeline
+# Bake the weights into the image so runs do not depend on a download.
+RUN python -c "from ultralytics import YOLO; YOLO('yolo11m.pt')"

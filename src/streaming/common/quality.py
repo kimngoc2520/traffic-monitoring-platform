@@ -188,7 +188,7 @@ def validate_output(df, schema, source, run_date, bronze_uri, mode, run_id=None)
     """Shared Parquet read-back checks; no assumption of 576 rows or second=0."""
     from functools import reduce
 
-    from src.streaming.common.keys import JOIN_KEY_PARTS
+    from src.streaming.common.keys import JOIN_KEY_PARTS, SOURCE_KEY_PARTS
 
     if df.columns != schema.fieldNames() or [f.dataType for f in df.schema] != [
         f.dataType for f in schema
@@ -210,10 +210,14 @@ def validate_output(df, schema, source, run_date, bronze_uri, mode, run_id=None)
         bad = bad | ~F.col("speed_ratio").eqNullSafe(expected)
     elif source == "weather":
         bad = bad | ~F.col("is_raining").eqNullSafe(F.col("rain") > 0)
+    elif source == "camera":
+        total = F.col("car_count") + F.col("motorcycle_count")
+        total = total + F.col("bus_count") + F.col("truck_count")
+        bad = bad | ~F.col("total_vehicles").eqNullSafe(total)
     stats = df.agg(
         F.count("*").alias("records"),
         F.countDistinct("event_id").alias("ids"),
-        F.countDistinct(F.struct(*JOIN_KEY_PARTS)).alias("keys"),
+        F.countDistinct(F.struct(*SOURCE_KEY_PARTS.get(source, JOIN_KEY_PARTS))).alias("keys"),
         F.count(F.when(bad, 1)).alias("bad"),
     ).first()
     if not stats.records or stats.bad or stats.records != stats.ids or stats.records != stats.keys:
