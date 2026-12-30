@@ -16,11 +16,13 @@ Examples in `samples/` are illustrative mock records, not actual observations.
 
 ## Silver publication (Phase 2)
 
-TomTom and Weather use `silver/<source>/date=YYYY-MM-DD/part-*.snappy.parquet`
-and `_SUCCESS.json`. The marker has exactly source, date, batches (nonempty Kafka
-micro-batches), records (validated Parquet rows), images (0), bytes (Parquet bytes),
-publishedAt (UTC), processing_run_id and schema_version. It is created last, after
-all captured batches, global event_id deduplication, Parquet read-back, quality
+TomTom and Weather use `silver/<source>/date=YYYY-MM-DD/part-*.snappy.parquet`;
+Camera Metadata uses `silver/camera/metadata/date=YYYY-MM-DD/part-*.snappy.parquet`.
+Each source has `_SUCCESS.json` with source, date, batches (nonempty Kafka
+micro-batches), records (validated Parquet rows), images, bytes (Parquet bytes),
+publishedAt (UTC), processing_run_id and schema_version. TomTom and Weather use
+`images=0`; Camera Metadata uses `images=records`. The marker is created last,
+after captured batches, global event_id deduplication, Parquet read-back, quality
 report and processing log. Legacy `_SUCCESS` remains readable with a warning.
 
 A logical query binds bucket/environment, source, UTC date, Bronze ETag+size,
@@ -35,9 +37,11 @@ not duplication. is_raining is rain > 0; free_flow_speed NULL/0 gives NULL ratio
 ## Gold traffic_base v1
 
 Gold uses a Vietnam local-date partition: `gold/traffic_base/date=YYYY-MM-DD/`.
-Silver UTC partitions intersecting the local day are required for **both** sources,
-including their `_SUCCESS.json` and Parquet inventory. The five-field Silver key is
-joined exactly with a FULL OUTER JOIN; `scheduled_ts` remains UTC and unchanged.
+Silver UTC partitions intersecting the local day and configured collection window
+are required for TomTom, Weather and Camera Metadata, including their
+`_SUCCESS.json` and Parquet inventory. Camera detections are not a Gold input. The
+five-field Silver key is joined exactly with a FULL OUTER JOIN across all three
+sources; `scheduled_ts` remains UTC and unchanged.
 `time_slot` is the UTC timestamp floored to ten minutes. Multiple observations for
 one `(data_mode, dataset_id, mapping_version, location_id, time_slot)` are errors.
 The Gold primary key is that five-field tuple with `time_slot`; a 144-slot grid is
@@ -45,7 +49,11 @@ required for each of the four locations configured in `configs/locations.yaml` a
 each dataset identity observed in the day, including entirely missing locations.
 Reject inputs with a different mapping version or an unknown location; current
 configuration must not be applied to a different historical mapping. Missing source
-values are null, never zero.
+values are null, never zero. Camera's source key is the five-field composite key
+plus `camera_id`; a Gold slot still requires one Camera observation. Inputs with
+multiple observations in one Gold slot fail validation. The configured camera ID
+for each location is checked before joining; no aggregation or arbitrary row
+selection is performed.
 
 The canonical ordered 47-field schema, types, and logical nullability are in
 `src/gold/schema.py`. `local_ts` is TIMESTAMP_NTZ in Asia/Ho_Chi_Minh and
@@ -55,6 +63,11 @@ TomTom `confidence` becomes `traffic_confidence`; `speed_ratio` comes from Silve
 current by free-flow travel time only when the denominator is positive. Weather
 observation age is `fetched_ts - current_time` in seconds. Speeds are km/h, travel
 times and observation age seconds, temperature °C, humidity %, precipitation and
-rain mm. Source event IDs and Gold processing identifiers provide lineage. Camera
-fields and `is_construction` are typed null until verified; `camera_missing=true`.
+rain mm. Camera Metadata maps `camera_id`, `event_id`, `image_uri`,
+`stale_indicator`, `avg_confidence`, and vehicle counts directly to the matching
+Gold fields. `camera_missing` is false only when a valid Camera row exists at the
+exact composite key; missing Camera fields remain null. A valid image with no
+detections keeps zero vehicle counts and may have null `avg_confidence`. Source
+event IDs and Gold processing identifiers provide lineage. `is_construction`
+remains typed null because no verified input supplies it.
 No lag, rolling, calendar-hour or prediction features belong to v1.

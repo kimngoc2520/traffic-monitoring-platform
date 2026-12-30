@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from pyspark.sql import functions as F
@@ -13,6 +13,70 @@ from src.gold.traffic_base import (
     validate_keys,
 )
 from src.streaming.common.sink import Sink
+from src.streaming.schema.camera_schema import CAMERA_SILVER_SCHEMA
+from src.streaming.schema.tomtom_schema import TOMTOM_SILVER_SCHEMA
+from src.streaming.schema.weather_schema import WEATHER_SILVER_SCHEMA
+
+
+def silver_record(schema, event_id, location_id, scheduled_ts, **overrides):
+    from pyspark.sql.types import (
+        ArrayType,
+        BooleanType,
+        DoubleType,
+        IntegerType,
+        LongType,
+        StringType,
+        TimestampType,
+    )
+
+    record = {}
+    for field in schema:
+        kind = field.dataType
+        if field.nullable:
+            value = None
+        elif isinstance(kind, StringType):
+            value = "value"
+        elif isinstance(kind, TimestampType):
+            value = scheduled_ts
+        elif isinstance(kind, (IntegerType, LongType)):
+            value = 0
+        elif isinstance(kind, DoubleType):
+            value = 0.0
+        elif isinstance(kind, BooleanType):
+            value = False
+        elif isinstance(kind, ArrayType):
+            value = []
+        else:
+            raise AssertionError(f"Uncovered Silver test type {kind}")
+        record[field.name] = value
+    record.update(
+        event_id=event_id,
+        dataset_id="dataset-1",
+        location_id=location_id,
+        mapping_version="1",
+        data_mode="sample",
+        scheduled_ts=scheduled_ts,
+        fetched_ts=scheduled_ts,
+        processed_at=scheduled_ts,
+        processing_run_id="silver-run",
+        schema_version="1.0",
+        bronze_uri="r2://sample-raw/bronze/test",
+    )
+    if schema is CAMERA_SILVER_SCHEMA:
+        record.update(
+            observation_id=event_id,
+            camera_id="cam-01",
+            source="camera",
+            image_uri="r2://sample-traffic/bronze/camera/image.jpg",
+            stale_indicator="unknown",
+            car_count=0,
+            motorcycle_count=0,
+            bus_count=0,
+            truck_count=0,
+            total_vehicles=0,
+        )
+    record.update(overrides)
+    return record
 
 
 def test_utc_day_window_and_adjacent_partitions():
@@ -42,7 +106,7 @@ def test_discovery_requires_valid_marker_and_fingerprints_inventory(tmp_path):
         "images": 0,
         "publishedAt": "2026-12-20T17:00:00Z",
         "bytes": 3,
-        "schema_version": "1",
+        "schema_version": "1.0",
         "processing_run_id": "run",
     }
     sink.write_json(f"{prefix}/_SUCCESS.json", marker)
@@ -195,18 +259,19 @@ def test_grid_and_transform(spark):
 
 
 def test_completed_marker_detects_changed_inputs_and_missing_metadata(tmp_path):
+    import src.gold.traffic_base as gold
     from src.gold.schema import SCHEMA_VERSION, TRAFFIC_BASE_SCHEMA
-    from src.gold.traffic_base import inspect_gold
 
     sink = Sink(root=str(tmp_path))
     day = date(2026, 12, 20)
-    output = "gold/traffic_base/date=2026-12-20"
+    output = f"{gold.DEFAULT_GOLD_OUTPUT_PREFIX}/date=2026-12-20"
     folder = tmp_path / output
     folder.mkdir(parents=True)
     (folder / "part-000.snappy.parquet").write_bytes(b"test")
     inventory = sink.inventory(output)
     marker = {
         "date": str(day),
+        "output_prefix": gold.DEFAULT_GOLD_OUTPUT_PREFIX,
         "schema_version": SCHEMA_VERSION,
         "processing_run_id": "r1",
         "records": 1,
@@ -216,22 +281,27 @@ def test_completed_marker_detects_changed_inputs_and_missing_metadata(tmp_path):
         "input_fingerprint": "fp1",
     }
     sink.write_json(f"{output}/_SUCCESS.json", marker)
-    assert inspect_gold(sink, day, "fp1")["state"] == "inconsistent"
+    assert gold.inspect_gold(sink, day, "fp1")["state"] == "inconsistent"
     sink.write_json(
         "gold/_metadata/schema/traffic_base_schema.json", TRAFFIC_BASE_SCHEMA.jsonValue()
     )
     sink.write_json(
-        f"gold/_metadata/quality_reports/traffic_base/date={day}/quality_report.json",
+        f"{gold.metadata_prefix()}/date={day}/quality_report.json",
         {"output_records": 1},
     )
     sink.write_json(
-        f"gold/_metadata/processing_logs/traffic_base/date={day}/run_r1.json",
-        {"input_fingerprint": "fp1", "output_inventory": inventory},
+        f"{gold.metadata_prefix()}/date={day}/run_r1.json",
+        {
+            "input_fingerprint": "fp1",
+            "output_prefix": gold.DEFAULT_GOLD_OUTPUT_PREFIX,
+            "output_inventory": inventory,
+            "output_bytes": 4,
+        },
     )
-    assert inspect_gold(sink, day, "fp1")["state"] == "complete"
-    assert inspect_gold(sink, day, "fp2")["state"] == "changed_input"
+    assert gold.inspect_gold(sink, day, "fp1")["state"] == "complete"
+    assert gold.inspect_gold(sink, day, "fp2")["state"] == "changed_input"
     (folder / "part-000.snappy.parquet").write_bytes(b"changed")
-    assert inspect_gold(sink, day, "fp1")["state"] == "inconsistent"
+    assert gold.inspect_gold(sink, day, "fp1")["state"] == "inconsistent"
 
 
 def test_publish_marker_last_and_idempotent_with_mocked_spark(tmp_path, monkeypatch):
@@ -240,7 +310,7 @@ def test_publish_marker_last_and_idempotent_with_mocked_spark(tmp_path, monkeypa
     sink = Sink(root=str(tmp_path))
     day = date(2026, 12, 20)
     inventories = [{"files": [{"key": "silver/tomtom/file.parquet"}]}]
-    monkeypatch.setattr(gold, "input_fingerprint", lambda _: "stable")
+    monkeypatch.setattr(gold, "input_fingerprint", lambda *args, **kwargs: "stable")
     monkeypatch.setattr(gold, "discover_day", lambda *_: inventories)
     monkeypatch.setattr(gold, "validate_gold", lambda *_: 1)
 
@@ -268,27 +338,310 @@ def test_publish_marker_last_and_idempotent_with_mocked_spark(tmp_path, monkeypa
 
     monkeypatch.setattr(sink, "parquet", write_parquet)
     original_write = sink.write_json
+    meta = gold.metadata_prefix()
 
     def verify_marker_is_last(key, obj, **kwargs):
         if key.endswith("_SUCCESS.json"):
             assert sink.head("gold/_metadata/schema/traffic_base_schema.json")
-            assert sink.head(
-                f"gold/_metadata/quality_reports/traffic_base/date={day}/quality_report.json"
-            )
-            assert sink.head(f"gold/_metadata/processing_logs/traffic_base/date={day}/run_r1.json")
+            assert sink.head(f"{meta}/date={day}/quality_report.json")
+            assert sink.head(f"{meta}/date={day}/run_r1.json")
         return original_write(key, obj, **kwargs)
 
     monkeypatch.setattr(sink, "write_json", verify_marker_is_last)
     report = {"output_records": 1}
     result = gold.publish(FakeSpark(), sink, day, inventories, FakeFrame(), report, "r1")
     assert result["state"] == "complete"
+    assert (tmp_path / "gold/traffic_base/date=2026-12-20").exists() is False
+    assert (tmp_path / "gold/traffic_base_v2/date=2026-12-20/_SUCCESS.json").exists()
     assert (
         gold.publish(FakeSpark(), sink, day, inventories, FakeFrame(), report, "r2")["state"]
         == "complete"
     )
-    monkeypatch.setattr(gold, "input_fingerprint", lambda _: "changed")
+    monkeypatch.setattr(gold, "input_fingerprint", lambda *args, **kwargs: "changed")
     with pytest.raises(RuntimeError, match="changed_input"):
         gold.publish(FakeSpark(), sink, day, inventories, FakeFrame(), report, "r3")
+
+
+class _PublishFrame:
+    def __init__(self, value="gold-row"):
+        self.value = value
+
+    def exceptAll(self, other):
+        return _CountFrame(0 if self.value == other.value else 1)
+
+
+class _CountFrame:
+    def __init__(self, count):
+        self.value = count
+
+    def limit(self, _number):
+        return self
+
+    def count(self):
+        return self.value
+
+
+class _PublishReader:
+    def parquet(self, *_paths):
+        return _PublishFrame()
+
+
+class _PublishSpark:
+    read = _PublishReader()
+
+
+def _publication_fixture(tmp_path, monkeypatch, *, fingerprint="stable"):
+    import src.gold.traffic_base as gold
+
+    sink = Sink(root=str(tmp_path))
+    day = date(2026, 12, 20)
+    inventories = [{"source": "camera", "date": str(day), "fingerprint": "input", "files": []}]
+    monkeypatch.setattr(gold, "input_fingerprint", lambda *args, **kwargs: fingerprint)
+    monkeypatch.setattr(gold, "discover_day", lambda *_args, **_kwargs: inventories)
+    monkeypatch.setattr(gold, "validate_gold", lambda *_args: 1)
+
+    def write_stage(_frame, prefix):
+        folder = tmp_path / prefix
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "part-00000.snappy.parquet").write_bytes(b"gold-row")
+
+    monkeypatch.setattr(sink, "parquet", write_stage)
+    return gold, sink, day, inventories
+
+
+def test_staging_publication_reuses_checkpoint_and_recovers_before_marker(tmp_path, monkeypatch):
+    gold, sink, day, inventories = _publication_fixture(tmp_path, monkeypatch)
+    original_same_or_create = sink.same_or_create
+    failed = False
+
+    def interrupt_marker(key, value):
+        nonlocal failed
+        if key.endswith("_SUCCESS.json") and not failed:
+            failed = True
+            raise RuntimeError("interrupted before completion marker")
+        return original_same_or_create(key, value)
+
+    monkeypatch.setattr(sink, "same_or_create", interrupt_marker)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        gold.publish(
+            _PublishSpark(), sink, day, inventories, _PublishFrame(), {"output_records": 1}, "run-a"
+        )
+    assert sink.head(f"{gold.DEFAULT_GOLD_OUTPUT_PREFIX}/date={day}/_SUCCESS.json") is None
+    staged = gold.inspect_staging(sink, day, "stable")
+    assert staged["state"] == "complete"
+    assert sink.inventory(f"{gold.DEFAULT_GOLD_OUTPUT_PREFIX}/date={day}")
+
+    def must_not_rewrite(_frame, _prefix):
+        raise AssertionError("verified staging was rewritten during recovery")
+
+    monkeypatch.setattr(sink, "parquet", must_not_rewrite)
+    result = gold.publish(
+        _PublishSpark(), sink, day, inventories, _PublishFrame(), {"output_records": 1}, "run-b"
+    )
+    assert result["state"] == "complete"
+    assert result["marker"]["processing_run_id"] == "run-a"
+
+
+def test_partial_staging_is_removed_only_within_its_fingerprint_prefix(tmp_path, monkeypatch):
+    gold, sink, day, inventories = _publication_fixture(tmp_path, monkeypatch)
+    stage = gold.staging_prefix(day, "stable")
+    partial = tmp_path / stage / "part-00000.snappy.parquet"
+    other = tmp_path / gold.staging_prefix(day, "other") / "part-00000.snappy.parquet"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"another-job")
+
+    attempts = 0
+
+    def interrupted_write(_frame, prefix):
+        nonlocal attempts
+        attempts += 1
+        folder = tmp_path / prefix
+        folder.mkdir(parents=True, exist_ok=True)
+        if attempts == 1:
+            (folder / "part-00000.snappy.parquet").write_bytes(b"truncated")
+            raise RuntimeError("interrupted staging write")
+        (folder / "part-00000.snappy.parquet").write_bytes(b"gold-row")
+
+    monkeypatch.setattr(sink, "parquet", interrupted_write)
+    with pytest.raises(RuntimeError, match="interrupted staging write"):
+        gold.publish(
+            _PublishSpark(),
+            sink,
+            day,
+            inventories,
+            _PublishFrame(),
+            {"output_records": 1},
+            "run-old",
+        )
+    assert partial.read_bytes() == b"truncated"
+    result = gold.publish(
+        _PublishSpark(), sink, day, inventories, _PublishFrame(), {"output_records": 1}, "run-new"
+    )
+    assert result["state"] == "complete"
+    assert partial.read_bytes() == b"gold-row"
+    assert other.read_bytes() == b"another-job"
+
+
+def test_incomplete_final_without_matching_checkpoint_fails_closed(tmp_path, monkeypatch):
+    gold, sink, day, inventories = _publication_fixture(tmp_path, monkeypatch)
+    final = tmp_path / gold.DEFAULT_GOLD_OUTPUT_PREFIX / f"date={day}"
+    final.mkdir(parents=True)
+    (final / "part-foreign.parquet").write_bytes(b"unknown")
+    with pytest.raises(RuntimeError, match="no verified staging checkpoint"):
+        gold.publish(
+            _PublishSpark(),
+            sink,
+            day,
+            inventories,
+            _PublishFrame(),
+            {"output_records": 1},
+            "run-new",
+        )
+    assert (final / "part-foreign.parquet").read_bytes() == b"unknown"
+
+
+def test_completed_legacy_gold_is_never_overwritten_by_versioned_publication(tmp_path, monkeypatch):
+    gold, sink, day, inventories = _publication_fixture(tmp_path, monkeypatch)
+    legacy = tmp_path / gold.LEGACY_GOLD_PREFIX / f"date={day}"
+    legacy.mkdir(parents=True)
+    original = legacy / "part-legacy.parquet"
+    original.write_bytes(b"published legacy Gold")
+    result = gold.publish(
+        _PublishSpark(), sink, day, inventories, _PublishFrame(), {"output_records": 1}, "run-new"
+    )
+    assert result["state"] == "complete"
+    assert original.read_bytes() == b"published legacy Gold"
+
+
+def test_gold_fingerprint_covers_schema_mapping_collection_and_output_prefix(monkeypatch):
+    import src.gold.traffic_base as gold
+
+    inventory = [{"source": "camera", "date": "2026-12-20", "fingerprint": "input"}]
+    base = gold.input_fingerprint(
+        inventory, date(2026, 12, 20), output_prefix="gold/traffic_base_v2"
+    )
+    changed_prefix = gold.input_fingerprint(
+        inventory, date(2026, 12, 20), output_prefix="gold/traffic_base_v3"
+    )
+    monkeypatch.setattr(gold, "configured_camera_mapping", lambda: {"loc": "cam-new"})
+    changed_mapping = gold.input_fingerprint(
+        inventory, date(2026, 12, 20), output_prefix="gold/traffic_base_v2"
+    )
+    assert base != changed_prefix != changed_mapping
+    for invalid in (
+        "gold/traffic_base",
+        "gold/_staging/x",
+        "gold/../outside",
+        "/gold/traffic_base_v2",
+    ):
+        with pytest.raises(ValueError, match="GOLD_OUTPUT_PREFIX"):
+            gold.resolve_output_prefix(invalid)
+
+
+def test_transient_r2_errors_retry_with_bound_and_auth_errors_do_not_retry(monkeypatch):
+    from botocore.exceptions import ClientError
+
+    import src.streaming.common.sink as sink_module
+
+    delays = []
+    monkeypatch.setattr(sink_module.time, "sleep", delays.append)
+    monkeypatch.setattr(sink_module.random, "uniform", lambda _low, _high: 0.2)
+
+    class FlakyClient:
+        calls = 0
+
+        def head_object(self, **_kwargs):
+            self.calls += 1
+            if self.calls < 3:
+                raise ClientError({"Error": {"Code": "SlowDown"}}, "HeadObject")
+            return {"ETag": "stable", "ContentLength": 1}
+
+    client = FlakyClient()
+    assert Sink(client=client, bucket="unit", retry_attempts=2).head("key")["ETag"] == "stable"
+    assert client.calls == 3
+    assert delays == pytest.approx([0.7, 1.2])
+
+    class DeniedClient:
+        calls = 0
+
+        def head_object(self, **_kwargs):
+            self.calls += 1
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "HeadObject")
+
+    denied = DeniedClient()
+    with pytest.raises(ClientError):
+        Sink(client=denied, bucket="unit", retry_attempts=5).head("key")
+    assert denied.calls == 1
+
+
+def test_gold_partition_lock_contention_fails_without_removing_owner(tmp_path, monkeypatch):
+    import src.gold.traffic_base as gold
+
+    sink = Sink(root=str(tmp_path))
+    key = gold.partition_lock_key(date(2026, 12, 20))
+    sink.write_json(key, {"owner": "active-writer"})
+    with pytest.raises(RuntimeError, match="Day lock held"):
+        with sink.lock(key, "second-writer"):
+            raise AssertionError("contending writer acquired Gold lock")
+    assert sink.read_json(key)["owner"] == "active-writer"
+
+
+def test_multi_date_resume_skips_completed_and_recovers_staged_date(tmp_path, monkeypatch):
+    import src.gold.traffic_base as gold
+
+    sink = Sink(root=str(tmp_path))
+    day1, day2, day3 = (date(2026, 12, number) for number in (20, 21, 22))
+    inventories_by_day = {
+        day: [{"source": "camera", "date": str(day), "fingerprint": f"input-{day}", "files": []}]
+        for day in (day1, day2, day3)
+    }
+    monkeypatch.setattr(
+        gold, "discover_day", lambda _sink, day, _collection=None: inventories_by_day[day]
+    )
+    monkeypatch.setattr(gold, "input_fingerprint", lambda inventory, day, *_a, **_k: f"fp-{day}")
+    monkeypatch.setattr(gold, "validate_gold", lambda *_args: 1)
+    built = []
+
+    def builder(_spark, _sink, day, _inventory, _mode, _collection, _run_id):
+        built.append(day)
+        return _PublishFrame(), {"output_records": 1}
+
+    monkeypatch.setattr(gold, "build_gold_day", builder)
+
+    def stage(_frame, prefix):
+        folder = tmp_path / prefix
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "part-00000.snappy.parquet").write_bytes(b"row")
+
+    monkeypatch.setattr(sink, "parquet", stage)
+    monkeypatch.setattr(_PublishReader, "parquet", lambda _self, *_paths: _PublishFrame())
+    original = sink.same_or_create
+    interrupt_once = True
+
+    def interrupt_day2_marker(key, value):
+        nonlocal interrupt_once
+        if key == f"{gold.DEFAULT_GOLD_OUTPUT_PREFIX}/date={day2}/_SUCCESS.json" and interrupt_once:
+            interrupt_once = False
+            raise RuntimeError("interrupted day two")
+        return original(key, value)
+
+    monkeypatch.setattr(sink, "same_or_create", interrupt_day2_marker)
+    gold.process_partition(_PublishSpark(), sink, day1, "sample", None)
+    with pytest.raises(RuntimeError, match="interrupted day two"):
+        gold.process_partition(_PublishSpark(), sink, day2, "sample", None)
+    assert built == [day1, day2]
+
+    monkeypatch.setattr(sink, "same_or_create", original)
+    assert (
+        gold.process_partition(_PublishSpark(), sink, day1, "sample", None)["state"] == "complete"
+    )
+    assert (
+        gold.process_partition(_PublishSpark(), sink, day2, "sample", None)["state"] == "complete"
+    )
+    assert (
+        gold.process_partition(_PublishSpark(), sink, day3, "sample", None)["state"] == "complete"
+    )
+    assert built == [day1, day2, day3]
 
 
 def test_discovery_compares_object_identity_not_request_metadata(tmp_path, monkeypatch):
@@ -308,7 +661,7 @@ def test_discovery_compares_object_identity_not_request_metadata(tmp_path, monke
             "images": 0,
             "publishedAt": "2026-12-20T17:00:00Z",
             "bytes": 3,
-            "schema_version": "1",
+            "schema_version": "1.0",
             "processing_run_id": "run",
         },
     )
@@ -373,10 +726,14 @@ def test_partial_collection_partition_discovery_and_slot_counts(monkeypatch):
 
     monkeypatch.setattr(gold, "discover_partition", discover)
     gold.discover_day(None, date(2026, 12, 13), collection)
-    assert seen == [(s, date(2026, 12, 13)) for s in ("tomtom", "weather")]
+    assert seen == [(s, date(2026, 12, 13)) for s in ("tomtom", "weather", "camera")]
     seen.clear()
     gold.discover_day(None, date(2026, 12, 14), collection)
-    assert len(seen) == 4
+    assert seen == [
+        (source, utc_day)
+        for source in ("tomtom", "weather", "camera")
+        for utc_day in (date(2026, 12, 13), date(2026, 12, 14))
+    ]
 
     def missing(_sink, source, day):
         raise ValueError(f"missing {source} {day}")
@@ -400,3 +757,180 @@ def test_collection_fingerprint_preserves_existing_full_day(monkeypatch):
     old = gold.input_fingerprint(inventory)
     assert gold.input_fingerprint(inventory, date(2026, 12, 14), collection) == old
     assert gold.input_fingerprint(inventory, date(2026, 12, 13), collection) != old
+
+
+def test_camera_discovery_metadata_path_and_images_contract(tmp_path):
+    day = date(2026, 12, 20)
+    prefix = f"silver/camera/metadata/date={day}"
+    folder = tmp_path / prefix
+    folder.mkdir(parents=True)
+    (folder / "part-000.snappy.parquet").write_bytes(b"camera")
+    sink = Sink(root=str(tmp_path))
+    marker = {
+        "source": "camera",
+        "date": str(day),
+        "records": 1,
+        "batches": 1,
+        "images": 1,
+        "publishedAt": "2026-12-20T17:00:00Z",
+        "bytes": 6,
+        "schema_version": "1.0",
+        "processing_run_id": "camera-run",
+    }
+    sink.write_json(f"{prefix}/_SUCCESS.json", marker)
+    assert discover_partition(sink, "camera", day)["source"] == "camera"
+    marker["images"] = 0
+    sink.write_json(f"{prefix}/_SUCCESS.json", marker, replace=True)
+    with pytest.raises(ValueError, match="marker lineage or counts"):
+        discover_partition(sink, "camera", day)
+
+
+def test_camera_partition_schema_and_logical_quality_validation(spark, tmp_path):
+    from src.gold.traffic_base import read_partition, validate_silver
+
+    day = date(2026, 12, 20)
+    timestamp = datetime(2026, 12, 20, 1, 0, 18)
+    frame = spark.createDataFrame(
+        [silver_record(CAMERA_SILVER_SCHEMA, "cam-event", "loc-01", timestamp)],
+        CAMERA_SILVER_SCHEMA,
+    )
+    validate_silver(frame, "camera")
+    sink = Sink(spark=spark, root=str(tmp_path))
+    prefix = f"silver/camera/metadata/date={day}"
+    sink.parquet(frame, prefix)
+    inventory = sink.inventory(prefix)
+    marker = {
+        "source": "camera",
+        "date": str(day),
+        "records": 1,
+        "batches": 1,
+        "images": 1,
+        "publishedAt": "2026-12-20T17:00:00Z",
+        "bytes": sum(item["bytes"] for item in inventory),
+        "schema_version": "1.0",
+        "processing_run_id": "silver-run",
+    }
+    sink.write_json(f"{prefix}/_SUCCESS.json", marker)
+    discovered = discover_partition(sink, "camera", day)
+    readback = read_partition(spark, sink, discovered)
+    assert readback.count() == 1
+    invalid = frame.withColumn("car_count", F.lit(-1))
+    with pytest.raises(ValueError, match="vehicle count"):
+        validate_silver(invalid, "camera")
+
+
+def test_three_source_full_outer_join_preserves_camera_only_zero_and_missing(spark):
+    from src.gold.traffic_base import quality_report, transform
+
+    day = date(2026, 12, 20)
+    base = datetime(2026, 12, 19, 17, 0, 18)
+    mapping = {
+        "loc-01": "cam-01",
+        "loc-02": "cam-02",
+        "loc-03": "cam-03",
+        "loc-04": "cam-04",
+    }
+    tomtom_rows = [silver_record(TOMTOM_SILVER_SCHEMA, "t1", "loc-01", base)]
+    weather_rows = [silver_record(WEATHER_SILVER_SCHEMA, "w1", "loc-01", base)]
+    camera_rows = [
+        silver_record(CAMERA_SILVER_SCHEMA, "c-zero", "loc-01", base, camera_id="cam-01"),
+        silver_record(
+            CAMERA_SILVER_SCHEMA,
+            "c-only",
+            "loc-01",
+            base + timedelta(minutes=10),
+            camera_id="cam-01",
+            car_count=1,
+            total_vehicles=1,
+            avg_confidence=0.8,
+        ),
+    ]
+    tomtom = spark.createDataFrame(tomtom_rows, TOMTOM_SILVER_SCHEMA)
+    weather = spark.createDataFrame(weather_rows, WEATHER_SILVER_SCHEMA)
+    camera = spark.createDataFrame(camera_rows, CAMERA_SILVER_SCHEMA)
+    joined = join_sources(tomtom, weather, camera, camera_mapping=mapping)
+    grid = build_grid(joined, day, mapping=("1", list(mapping)))
+    gold = transform(grid, "gold-run", datetime(2026, 12, 20, tzinfo=UTC))
+    rows = {
+        row.scheduled_ts: row
+        for row in gold.filter(F.col("location_id") == "loc-01").collect()
+        if row.scheduled_ts is not None
+    }
+    zero = rows[base]
+    camera_only = rows[base + timedelta(minutes=10)]
+    assert gold.count() == 576
+    assert zero.camera_event_id == "c-zero" and not zero.camera_missing
+    assert zero.total_vehicles == 0 and zero.avg_confidence is None
+    assert camera_only.camera_event_id == "c-only" and not camera_only.camera_missing
+    assert camera_only.tomtom_missing and camera_only.weather_missing
+    assert camera_only.car_count == camera_only.total_vehicles == 1
+    report = quality_report(
+        gold,
+        day,
+        {"tomtom": 1, "weather": 1, "camera": 2},
+        {"tomtom": 1, "weather": 1, "camera": 2},
+        joined_count=joined.count(),
+    )
+    assert report["output_records"] == report["distinct_gold_primary_keys"] == 576
+    assert report["duplicate_gold_primary_keys"] == 0
+    assert report["tomtom_records"] == report["weather_records"] == 1
+    assert report["camera_records"] == 2 and report["matched_all_three"] == 1
+    assert report["camera_quality"]["zero_vehicle_images"] == 1
+    assert report["camera_quality"]["camera_null_avg_confidence"] == 1
+
+
+def test_camera_mapping_and_composite_conflicts_are_rejected(spark):
+    timestamp = datetime(2026, 12, 19, 17, 0, 18)
+    mapping = {"loc-01": "cam-01"}
+    camera = spark.createDataFrame(
+        [silver_record(CAMERA_SILVER_SCHEMA, "c1", "loc-01", timestamp, camera_id="other")],
+        CAMERA_SILVER_SCHEMA,
+    )
+    with pytest.raises(ValueError, match="configured camera mapping"):
+        from src.gold.traffic_base import validate_camera_mapping
+
+        validate_camera_mapping(camera, mapping)
+
+    conflict = spark.createDataFrame(
+        [
+            silver_record(CAMERA_SILVER_SCHEMA, "c1", "loc-01", timestamp, camera_id="cam-01"),
+            silver_record(CAMERA_SILVER_SCHEMA, "c2", "loc-01", timestamp, camera_id="cam-01"),
+        ],
+        CAMERA_SILVER_SCHEMA,
+    )
+    with pytest.raises(ValueError, match="duplicate or conflicting composite"):
+        validate_keys(conflict, "camera")
+
+
+def test_camera_observations_in_one_gold_slot_are_rejected(spark):
+    timestamp = datetime(2026, 12, 19, 17, 0, 18)
+    mapping = {f"loc-0{i}": f"cam-0{i}" for i in range(1, 5)}
+    empty_tomtom = spark.createDataFrame([], TOMTOM_SILVER_SCHEMA)
+    empty_weather = spark.createDataFrame([], WEATHER_SILVER_SCHEMA)
+    camera = spark.createDataFrame(
+        [
+            silver_record(CAMERA_SILVER_SCHEMA, "c1", "loc-01", timestamp, camera_id="cam-01"),
+            silver_record(
+                CAMERA_SILVER_SCHEMA,
+                "c2",
+                "loc-01",
+                timestamp + timedelta(seconds=4),
+                camera_id="cam-01",
+            ),
+        ],
+        CAMERA_SILVER_SCHEMA,
+    )
+    joined = join_sources(empty_tomtom, empty_weather, camera, camera_mapping=mapping)
+    with pytest.raises(ValueError, match="same Gold time slot"):
+        build_grid(joined, date(2026, 12, 20), mapping=("1", list(mapping)))
+
+
+def test_input_fingerprint_includes_camera_inventory():
+    from src.gold.traffic_base import input_fingerprint
+
+    tomtom = {"source": "tomtom", "date": "2026-12-13", "fingerprint": "t"}
+    weather = {"source": "weather", "date": "2026-12-13", "fingerprint": "w"}
+    camera = {"source": "camera", "date": "2026-12-13", "fingerprint": "c1"}
+    first = input_fingerprint([tomtom, weather, camera])
+    camera["fingerprint"] = "c2"
+    assert input_fingerprint([tomtom, weather, camera]) != first

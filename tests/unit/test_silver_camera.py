@@ -2,26 +2,10 @@
 
 import json
 
-import pytest
-from pyspark.sql import SparkSession
-
 from src.streaming import silver
 from src.streaming.processors import camera_processor
 
 DAY = "2026-12-17"
-
-
-@pytest.fixture(scope="module")
-def spark():
-    session = (
-        SparkSession.builder.master("local[2]")
-        .config("spark.sql.session.timeZone", "UTC")
-        .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.hadoop.mapreduce.fileoutputcommitter.marksuccessfuljobs", "false")
-        .getOrCreate()
-    )
-    yield session
-    session.stop()
 
 
 def observation(event_id, camera, second=7, image="ok"):
