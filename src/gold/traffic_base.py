@@ -252,22 +252,28 @@ def validate_keys(frame, source: str) -> None:
         raise ValueError("camera: duplicate source key")
 
 
-def configured_camera_mapping():
-    """Return configured camera IDs by location for fail-closed sample mapping checks."""
-    import yaml
+def configured_camera_mapping(data_mode=None, dataset_id=None, mapping_version=None):
+    """Return Camera IDs from the mapping selected by complete source identity."""
+    from src.common.location_mapping import resolve_mapping, resolve_mapping_for_mode
 
-    from src.common.config import project_root, resolve_config_dir
-
-    config_dir = resolve_config_dir()
-    if not config_dir.is_absolute():
-        config_dir = project_root() / config_dir
-    document = yaml.safe_load((config_dir / "locations.yaml").read_text(encoding="utf-8"))
-    return {item["location_id"]: item.get("camera_id") for item in document["locations"]}
-
+    if data_mode is None and dataset_id is None and mapping_version is None:
+        mapping = resolve_mapping_for_mode("sample")
+    elif data_mode is not None and dataset_id is None and mapping_version is None:
+        mapping = resolve_mapping_for_mode(data_mode)
+    elif data_mode is not None and dataset_id is not None and mapping_version is not None:
+        mapping = resolve_mapping(data_mode, dataset_id, mapping_version)
+    else:
+        raise ValueError("Supply all mapping identity fields or none")
+    return mapping["camera_mapping"]
 
 def validate_camera_mapping(camera, mapping=None):
-    """Reject Camera rows outside the configured one-camera-per-location mapping."""
-    mapping = mapping or configured_camera_mapping()
+    """Reject Camera rows outside the Camera mapping for their full Silver identity."""
+    from src.common.location_mapping import resolve_mapping_from_frames
+
+    if mapping is None:
+        mapping = resolve_mapping_from_frames([camera])["camera_mapping"]
+    elif "camera_mapping" in mapping:
+        mapping = mapping["camera_mapping"]
     configured = [(location, camera_id) for location, camera_id in mapping.items() if camera_id]
     if len(configured) != len(mapping) or len({camera_id for _, camera_id in configured}) != len(
         configured
@@ -290,7 +296,6 @@ def validate_camera_mapping(camera, mapping=None):
         raise ValueError("camera Silver contains a row outside configured camera mapping")
     return camera
 
-
 def join_sources(tomtom, weather, camera=None, camera_mapping=None):
     """Exact FULL JOIN; retain each source as a struct to preserve lineage."""
     validate_keys(tomtom, "tomtom")
@@ -311,26 +316,36 @@ def join_sources(tomtom, weather, camera=None, camera_mapping=None):
     return joined.join(camera_side, list(JOIN_KEYS), "full")
 
 
-def configured_locations():
-    """Read the current versioned location mapping, without inferring historical membership."""
-    import yaml
+def configured_locations(data_mode=None, dataset_id=None, mapping_version=None):
+    """Return location IDs from the mapping selected by complete source identity."""
+    from src.common.location_mapping import resolve_mapping, resolve_mapping_for_mode
 
-    from src.common.config import project_root, resolve_config_dir
-
-    config_dir = resolve_config_dir()
-    if not config_dir.is_absolute():
-        config_dir = project_root() / config_dir
-    document = yaml.safe_load((config_dir / "locations.yaml").read_text(encoding="utf-8"))
-    version = str(document["mapping_version"])
-    locations = [item["location_id"] for item in document["locations"]]
-    if not version or len(locations) != 4 or len(set(locations)) != 4:
-        raise ValueError("Expected exactly four distinct active configured locations")
-    return version, locations
-
+    if data_mode is None and dataset_id is None and mapping_version is None:
+        mapping = resolve_mapping_for_mode("sample")
+    elif data_mode is not None and dataset_id is None and mapping_version is None:
+        mapping = resolve_mapping_for_mode(data_mode)
+    elif data_mode is not None and dataset_id is not None and mapping_version is not None:
+        mapping = resolve_mapping(data_mode, dataset_id, mapping_version)
+    else:
+        raise ValueError("Supply all mapping identity fields or none")
+    return mapping["mapping_version"], mapping["location_ids"]
 
 def build_grid(joined, day, mapping=None, collection=None):
-    """Grid configured locations for each observed dataset/mapping identity."""
-    version, locations = mapping or configured_locations()
+    """Grid all four locations from the mapping resolved for the joined identity."""
+    if mapping is None:
+        from src.common.location_mapping import resolve_mapping_from_frames
+
+        mapping = resolve_mapping_from_frames([joined])
+    if isinstance(mapping, dict):
+        version, locations = mapping["mapping_version"], mapping["location_ids"]
+        context_invalid = (
+            (F.col("data_mode") != F.lit(mapping["data_mode"]))
+            | (F.col("dataset_id") != F.lit(mapping["dataset_id"]))
+            | (F.col("mapping_version") != F.lit(mapping["mapping_version"]))
+        )
+    else:
+        version, locations = mapping
+        context_invalid = F.col("mapping_version") != F.lit(version)
     start, end = utc_window(day, "Asia/Ho_Chi_Minh")
     filtered = joined.filter(
         (F.col("scheduled_ts") >= F.lit(start)) & (F.col("scheduled_ts") < F.lit(end))
@@ -341,17 +356,13 @@ def build_grid(joined, day, mapping=None, collection=None):
     key = [*JOIN_KEYS[:-1], "time_slot"]
     if slotted.groupBy(*key).count().filter(F.col("count") > 1).limit(1).count():
         raise ValueError("Multiple exact observations fall in the same Gold time slot")
-    if (
-        slotted.filter(
-            (F.col("mapping_version") != version) | ~F.col("location_id").isin(locations)
+    if slotted.filter(context_invalid | ~F.col("location_id").isin(locations)).limit(1).count():
+        raise ValueError(
+            "Silver identity, location or mapping_version does not match resolved configuration"
         )
-        .limit(1)
-        .count()
-    ):
-        raise ValueError("Silver location or mapping_version does not match current configuration")
     identities = slotted.select("data_mode", "dataset_id", "mapping_version").distinct()
-    if not identities.limit(1).count():
-        raise ValueError("Cannot infer dataset identity from empty inputs")
+    if identities.count() != 1:
+        raise ValueError("A Gold day must contain exactly one resolved data identity")
     if collection and identities.select("data_mode", "dataset_id").distinct().limit(2).count() > 1:
         raise ValueError("Collection bounds must apply to exactly one dataset identity per run")
     locations_df = joined.sparkSession.createDataFrame(
@@ -362,7 +373,6 @@ def build_grid(joined, day, mapping=None, collection=None):
         (F.lit(int(start.timestamp())) + F.col("id") * 600).cast("timestamp").alias("time_slot")
     )
     return identities.crossJoin(slots).join(slotted, key, "left")
-
 
 def transform(grid, run_id, processed_at):
     from src.gold.schema import SCHEMA_VERSION, TRAFFIC_BASE_SCHEMA
@@ -948,6 +958,9 @@ def input_fingerprint(inventories, day=None, collection=None, output_prefix=None
         start, end = collection_intersection(day, collection)
         if (start, end) != utc_window(day, GOLD_TIMEZONE):
             effective_window = [start.isoformat(), end.isoformat()]
+    from src.common.location_mapping import resolve_mapping_for_mode
+
+    mapping = resolve_mapping_for_mode(mode or "sample")
     source_schemas = {name: schema.jsonValue() for name, schema in SCHEMAS.items()}
     identity = {
         "data_mode": mode,
@@ -962,8 +975,8 @@ def input_fingerprint(inventories, day=None, collection=None, output_prefix=None
         "join_keys": JOIN_KEYS,
         "slot_minutes": SLOT_MINUTES,
         "timezone": GOLD_TIMEZONE,
-        "locations": configured_locations(),
-        "camera_mapping": configured_camera_mapping(),
+        "locations": (mapping["mapping_version"], mapping["location_ids"]),
+        "camera_mapping": mapping["camera_mapping"],
         "collection_window": effective_window,
     }
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()
@@ -1226,8 +1239,14 @@ def build_gold_day(spark, sink, day, inventories, mode, collection, run_id):
     camera = read_day(spark, sink, inventories, day, "camera", mode, collection)
     for frame, source in ((tomtom, "tomtom"), (weather, "weather"), (camera, "camera")):
         validate_keys(frame, source)
-    joined = join_sources(tomtom, weather, camera)
-    gold = transform(build_grid(joined, day, collection=collection), run_id, datetime.now(UTC))
+    from src.common.location_mapping import resolve_mapping_from_frames, validate_mapping_frame
+
+    mapping = resolve_mapping_from_frames([tomtom, weather, camera])
+    for frame, source in ((tomtom, "tomtom"), (weather, "weather"), (camera, "camera")):
+        validate_mapping_frame(frame, source, mapping)
+    joined = join_sources(tomtom, weather, camera, camera_mapping=mapping)
+    gold_grid = build_grid(joined, day, mapping=mapping, collection=collection)
+    gold = transform(gold_grid, run_id, datetime.now(UTC))
     day_counts = {"tomtom": tomtom.count(), "weather": weather.count(), "camera": camera.count()}
     input_counts = {
         source: sum(item["marker"]["records"] for item in inventories if item["source"] == source)

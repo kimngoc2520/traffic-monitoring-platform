@@ -4,9 +4,10 @@ Pipeline Silver Phase 2 chạy local WSL hoặc Docker Desktop:
 
 `R2 Bronze → Python streaming reader → Kafka → Spark Structured Streaming → R2 Silver`
 
-TomTom và Weather dùng chung orchestration, schema validation, quality, checkpoint,
-publication và recovery. Camera/YOLO thuộc nhánh teammate, chưa được xử lý ở đây.
-Cloudflare collector không thay đổi. Không có scheduler hoặc cloud deployment.
+TomTom, Weather và Camera Metadata dùng hợp đồng Silver/Gold có schema, quality,
+checkpoint, publication và recovery. Camera detections được giữ trong Gold theo
+observation; chạy Silver Camera cần image/YOLO dependencies riêng. Cloudflare Collector
+được giữ theo thay đổi từ main; chưa có scheduler hoặc cloud deployment.
 
 Xem [báo cáo kiểm thử Phase 2](docs/report/SILVER_IMPLEMENTATION_NOTES.md) và
 [data contract](docs/architecture/data_contract.md) để review kết quả và giới hạn.
@@ -23,6 +24,12 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m pip install -e '.[dev]'
 ```
+
+Mapping version 2 của bốn location thuộc dataset `hcmc-traffic-v2` nằm trong
+`configs/locations.yaml`; tọa độ, camera, hướng và đoạn đường cần xác minh thực tế.
+Cloud collector và hướng dẫn vận hành nằm tại
+`infra/cloudflare/collector/README.md`. Gold hỗ trợ mapping version 1 cho sample
+lịch sử và version 2 cho cấu hình real; xem [Gold implementation notes](docs/report/GOLD_IMPLEMENTATION_NOTES.md).
 
 Copy `.env.example` thành `.env` nếu chưa có. Tái sử dụng `.env` hiện tại, không
 commit hoặc in credentials. Cần R2 endpoint/access key/secret key, hai bucket lake
@@ -197,11 +204,10 @@ App xử lý producer và Spark trong cùng container, master `local[2]`, RAM ap
 2200 MiB. Kafka có healthcheck và mạng `traffic-monitoring` dùng chung.
 Không cần spark-master/spark-worker cho pipeline này.
 
-Teammate Camera có thể bổ sung service dùng image riêng cùng network và Kafka
-bootstrap `kafka:9092`; dùng event_id, cùng envelope/schema conventions, env R2,
-checkpoint prefix riêng camera và marker JSON. Đăng ký processor theo giao diện
-`transform(raw_json_df, data_mode) -> (valid, quarantine, duplicates)` khi schema
-Camera đã thống nhất. Không cài vision dependencies vào image TomTom/Weather.
+Silver Camera dùng image/dependencies riêng và cùng Kafka network; Gold đọc Camera
+Metadata như một nguồn observation, không đọc bảng YOLO detections riêng. Giữ
+`event_id`, envelope/schema, environment và checkpoint conventions của Silver. Không
+cài vision dependencies vào image TomTom/Weather.
 
 ## Notebook
 
@@ -269,11 +275,13 @@ Nếu một process đã bị hard kill, chỉ sau khi xác nhận nó đã dừ
 Không dùng flag này để vượt qua một writer còn hoạt động. CLI hỗ trợ
 `--retries 0..3` (mặc định 0) cho retry có giới hạn, giữ topic/query ổn định.
 
-### Gold traffic_base v1
+### Gold traffic_base v2
 
-Gold dùng Spark Batch đọc Silver R2 qua S3A, FULL JOIN theo key Silver gốc,
-sau đó tạo lưới 10 phút theo ngày Việt Nam. Schema 47 cột và các quy tắc nằm
-trong `src/gold/schema.py` và `docs/architecture/data_contract.md`. Chạy
+Gold v2 dùng Spark Batch đọc Silver R2 qua S3A, FULL JOIN theo composite key Silver
+năm trường, sau đó tạo lưới 10 phút theo ngày Việt Nam. Output sample dùng
+`gold/traffic_base_v2`; Gold legacy `gold/traffic_base` được giữ nguyên. Schema 47 cột
+và các quy tắc nằm trong `src/gold/schema.py` và `docs/architecture/data_contract.md`.
+
 `notebooks/silver_to_gold.ipynb` từng cell sau khi cấu hình R2; `LOCATION_ID` và
 `LIMIT` chỉ lọc preview, `TEST_WRITE` mặc định là False.
 
@@ -285,13 +293,15 @@ make gold START=2026-12-13 END=2026-12-23 ENV=sample
 ```
 
 `gold-dry` chỉ đọc metadata để lập kế hoạch. Các lệnh dùng image Spark hiện có,
-không khởi động Kafka; Spark UI ở `localhost:4040` khi chạy job. Lưới dùng bốn
-location trong `configs/locations.yaml`, kể cả location thiếu cả hai nguồn.
-Job từ chối mapping_version hoặc location Silver không khớp cấu hình; khi không
-có record nào, cần xác định dataset identity trước khi tạo partition. Partition
-đã có marker hợp lệ không bị ghi đè; nếu input thay đổi, job báo cần xử lý lại.
-Lần ghi bị gián đoạn có thể để lại Parquet không có marker và sẽ bị từ chối
-ghi tiếp cho đến khi người vận hành xác minh và xử lý thủ công.
+không khởi động Kafka; Spark UI ở `localhost:4040` khi chạy job. Mapping được
+resolve theo đầy đủ `data_mode`, `dataset_id` và `mapping_version`: sample lịch sử
+dùng `configs/locations_v1.yaml`, real dùng `configs/locations.yaml`. Hai mode có
+thể dùng cùng dataset ID. Lưới dùng bốn location của mapping đã resolve, kể cả
+location thiếu cả hai nguồn. Job từ chối input không khớp mapping; khi không có
+record nào, cần xác định dataset identity trước khi tạo partition. Partition đã có
+marker hợp lệ không bị ghi đè; nếu input thay đổi, job báo cần xử lý lại. Lần ghi
+bị gián đoạn có thể để lại Parquet không có marker và sẽ bị từ chối ghi tiếp cho đến
+khi người vận hành xác minh và xử lý thủ công.
 
 Sample mặc định collection `[2026-12-13T00:00:00Z, 2026-12-23T00:00:00Z)`;
 Gold vẫn có 576 dòng/ngày, nhưng expected collection slots là 408 ngày 13/12 và

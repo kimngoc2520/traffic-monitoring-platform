@@ -316,17 +316,25 @@ def prepare_day(
     return valid, invalid, report
 
 
-def location_config():
+def location_config(data_mode=None, dataset_id=None, mapping_version=None):
+    """Resolve the four location IDs for this source mode and polling interval."""
     import yaml
+
+    from src.common.location_mapping import resolve_mapping, resolve_mapping_for_mode
 
     root = Path(__file__).resolve().parents[2]
     config_dir = Path(os.getenv("CONFIG_DIR", str(root / "configs")))
-    with (config_dir / "locations.yaml").open(encoding="utf-8-sig") as stream:
-        locations = [x["location_id"] for x in yaml.safe_load(stream)["locations"]]
+    if data_mode is None and dataset_id is None and mapping_version is None:
+        mapping = resolve_mapping_for_mode("sample", config_dir)
+    elif data_mode is not None and dataset_id is None and mapping_version is None:
+        mapping = resolve_mapping_for_mode(data_mode, config_dir)
+    elif data_mode is not None and dataset_id is not None and mapping_version is not None:
+        mapping = resolve_mapping(data_mode, dataset_id, mapping_version, config_dir)
+    else:
+        raise ValueError("Supply all mapping identity fields or none")
     with (config_dir / "app.yaml").open(encoding="utf-8-sig") as stream:
         interval = yaml.safe_load(stream)["app"]["polling_interval_seconds"]
-    return locations, interval
-
+    return mapping["location_ids"], interval
 
 def legacy_batches(evidence_path, source, run_id, records):
     """Read actual Phase 1 query progress; never infer historic batch count from files."""
@@ -475,7 +483,7 @@ def run_silver(
                 intent = sink.read_json(intent_key)
                 if not intent:
                     t0 = time.perf_counter()
-                    locations, interval = location_config()
+                    locations, interval = location_config(config.env)
                     extras = {}
                     valid, invalid, report = prepare_day(
                         raw,
@@ -489,6 +497,14 @@ def run_silver(
                         interval,
                         extras,
                     )
+                    if report["valid_records"]:
+                        from src.common.location_mapping import (
+                            resolve_mapping_from_frames,
+                            validate_mapping_frame,
+                        )
+
+                        resolved_mapping = resolve_mapping_from_frames([valid])
+                        validate_mapping_frame(valid, source, resolved_mapping)
                     metrics["processing_seconds"] = time.perf_counter() - t0
                     report.update(
                         source=source,
@@ -530,6 +546,14 @@ def run_silver(
                 schema = SOURCES[source][1]
                 staged = spark.read.parquet(sink.path(intent["staged"]))
                 validate_output(staged, schema, source, run_date, bronze.uri, config.env, run_id)
+                if staged.limit(1).count():
+                    from src.common.location_mapping import (
+                        resolve_mapping_from_frames,
+                        validate_mapping_frame,
+                    )
+
+                    staged_mapping = resolve_mapping_from_frames([staged])
+                    validate_mapping_frame(staged, source, staged_mapping)
                 names = {f["key"].rsplit("/", 1)[-1] for f in intent["files"]}
                 if (
                     any(f["key"].rsplit("/", 1)[-1] not in names for f in sink.inventory(out))

@@ -15,15 +15,33 @@ def read(spark, env):
 
 def test_tomtom_rules(spark, env):
     lines = [
-        tomtom("ok"),
-        tomtom("dup"),
-        tomtom("dup"),
-        tomtom("conf"),
-        tomtom("conf", flow={"currentSpeed": 99}),
-        tomtom("nospeed", flow={"freeFlowSpeed": 40}),
-        tomtom("noconf", flow={"currentSpeed": 20, "freeFlowSpeed": 40}),
-        tomtom("ff0", flow={"currentSpeed": 20, "freeFlowSpeed": 0}),
-        tomtom("badconf", flow={"currentSpeed": 20, "freeFlowSpeed": 40, "confidence": 1.5}),
+        tomtom("ok", location_id="loc-01"),
+        tomtom("dup", location_id="loc-02"),
+        tomtom("dup", location_id="loc-02"),
+        tomtom("conf", location_id="loc-03"),
+        tomtom("conf", flow={"currentSpeed": 99}, location_id="loc-03"),
+        tomtom("nospeed", flow={"freeFlowSpeed": 40}, location_id="loc-04"),
+        tomtom(
+            "noconf",
+            flow={"currentSpeed": 20, "freeFlowSpeed": 40},
+            location_id="loc-02",
+            scheduled_ts=f"{DAY}T10:10:00Z",
+            fetched_ts=f"{DAY}T10:10:05Z",
+        ),
+        tomtom(
+            "ff0",
+            flow={"currentSpeed": 20, "freeFlowSpeed": 0},
+            location_id="loc-03",
+            scheduled_ts=f"{DAY}T10:10:00Z",
+            fetched_ts=f"{DAY}T10:10:05Z",
+        ),
+        tomtom(
+            "badconf",
+            flow={"currentSpeed": 20, "freeFlowSpeed": 40, "confidence": 1.5},
+            location_id="loc-04",
+            scheduled_ts=f"{DAY}T10:10:00Z",
+            fetched_ts=f"{DAY}T10:10:05Z",
+        ),
         tomtom(None),
         "{bad",
         "not json",
@@ -94,14 +112,19 @@ def test_global_dedup_and_composite_conflicts(spark):
     from src.streaming.silver import prepare_day
 
     lines = [
-        tomtom("repeat"),
-        tomtom("repeat"),
-        tomtom("other-id", location_id="l-repeat"),
-        tomtom("separate-slot", scheduled_ts=f"{DAY}T10:10:18Z", fetched_ts=f"{DAY}T10:10:20Z"),
+        tomtom("repeat", location_id="loc-01"),
+        tomtom("repeat", location_id="loc-01"),
+        tomtom("other-id", location_id="loc-01"),
+        tomtom(
+            "separate-slot",
+            location_id="loc-01",
+            scheduled_ts=f"{DAY}T10:10:18Z",
+            fetched_ts=f"{DAY}T10:10:20Z",
+        ),
     ]
     raw = spark.createDataFrame([(line,) for line in lines], "raw_json string")
     valid, invalid, report = prepare_day(
-        raw, "tomtom", DAY, "sample", "r2://sample/bronze", "run", f"{DAY}T12:00:00Z", ["l-repeat"]
+        raw, "tomtom", DAY, "sample", "r2://sample/bronze", "run", f"{DAY}T12:00:00Z", ["loc-01"]
     )
     assert [row.event_id for row in valid.select("event_id").collect()] == ["separate-slot"]
     assert report["duplicate_records"] == 1

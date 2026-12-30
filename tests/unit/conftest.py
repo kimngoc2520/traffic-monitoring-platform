@@ -58,9 +58,9 @@ def meta(event_id, source, **over):
     m = dict(
         schema_version="1",
         event_id=event_id,
-        dataset_id="d",
-        location_id=f"l-{event_id}",
-        mapping_version="v1",
+        dataset_id="hcmc-traffic-v2",
+        location_id="loc-01",
+        mapping_version="1",
         scheduled_ts=f"{DAY}T10:00:00Z",
         fetched_ts=f"{DAY}T10:00:05Z",
         source=source,
@@ -92,7 +92,16 @@ def tomtom(event_id, flow=None, **meta_over):
     )
 
 
-def weather(event_id, when=f"{DAY}T10:00", offset=0, **cur):
+def weather(
+    event_id,
+    when=f"{DAY}T10:00",
+    offset=0,
+    *,
+    location_id=None,
+    scheduled_ts=None,
+    fetched_ts=None,
+    **cur,
+):
     current = {
         "time": when,
         "interval": 900,
@@ -105,9 +114,16 @@ def weather(event_id, when=f"{DAY}T10:00", offset=0, **cur):
     }
     current.update(cur)
     current = {k: v for k, v in current.items() if v != "DROP"}
+    metadata_overrides = {}
+    if location_id is not None:
+        metadata_overrides["location_id"] = location_id
+    if scheduled_ts is not None:
+        metadata_overrides["scheduled_ts"] = scheduled_ts
+    if fetched_ts is not None:
+        metadata_overrides["fetched_ts"] = fetched_ts
     return json.dumps(
         {
-            "metadata": meta(event_id, "weather"),
+            "metadata": meta(event_id, "weather", **metadata_overrides),
             "content": {
                 "latitude": 10.8,
                 "longitude": 106.7,

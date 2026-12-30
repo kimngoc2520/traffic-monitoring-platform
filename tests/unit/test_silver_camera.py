@@ -8,12 +8,12 @@ from src.streaming.processors import camera_processor
 DAY = "2026-12-17"
 
 
-def observation(event_id, camera, second=7, image="ok"):
+def observation(event_id, camera, second=7, image="ok", location="loc1"):
     meta = {
         "event_id": event_id,
         "schema_version": "1.0",
         "dataset_id": "d",
-        "location_id": "loc1",
+        "location_id": location,
         "mapping_version": "v1",
         "source": "camera",
         "data_mode": "sample",
@@ -30,7 +30,7 @@ def test_camera_end_to_end(spark, tmp_path, monkeypatch):
     lines = [
         observation("e1", "cam1"),
         observation("e1", "cam1"),  # exact duplicate
-        observation("e2", "cam2"),  # same location and time, other camera: valid
+        observation("e2", "cam2", location="loc2"),  # distinct mapped location and camera
         observation("e3", "cam3", image="missing"),  # quarantined
     ]
     bronze = tmp_path / "bronze_root/bronze/camera" / f"date={DAY}"
@@ -39,6 +39,17 @@ def test_camera_end_to_end(spark, tmp_path, monkeypatch):
     (bronze / "_SUCCESS.json").write_text(json.dumps({"records": len(lines)}))
     (tmp_path / "locations.yaml").write_text("locations:\n- location_id: loc1\n")
     (tmp_path / "app.yaml").write_text("app:\n  polling_interval_seconds: 600\n")
+    (tmp_path / "locations_v1.yaml").write_text(
+        "mapping_version: 'v1'\nlocations:\n"
+        "  - location_id: loc1\n    camera_id: cam1\n"
+        "  - location_id: loc2\n    camera_id: cam2\n"
+        "  - location_id: loc3\n    camera_id: cam3\n"
+        "  - location_id: loc4\n    camera_id: cam4\n"
+    )
+    (tmp_path / "location_mappings.yaml").write_text(
+        "mappings:\n  - data_mode: sample\n    dataset_id: d\n"
+        "    mapping_version: v1\n    config: locations_v1.yaml\n"
+    )
     monkeypatch.setenv("BRONZE_ROOT", str(tmp_path / "bronze_root"))
     monkeypatch.setenv("SILVER_ROOT", str(tmp_path / "out"))
     monkeypatch.setenv("CONFIG_DIR", str(tmp_path))

@@ -1,12 +1,22 @@
 # Phase 1 raw data contract (1.0)
 
-Phase 2 team decision supersedes the earlier three-field join key. In each source table/environment,
-primary key, deduplication key and UTF-8 Kafka partition key are `event_id` (required, never fabricated).
-Composite join key: `data_mode`, `dataset_id`, `mapping_version`, `location_id`, `scheduled_ts`.
-`processing_run_id` tracks processing. Silver retains the five components; no string join_key column.
-`scheduled_ts` is preserved exactly: seconds need not be zero (e.g. `2026-12-20T10:20:18.000Z`).
-Coverage alone floors a temporary timestamp to the configured 10-minute slot; that slot is not a key.
- All timestamps are ISO 8601 UTC. `scheduled_ts` is the Cron slot, `fetched_ts` is after the full download, and `event_ts` is the source observation time only when reliably available (Open-Meteo current.time with UTC offset 0); otherwise null. It is never fabricated. Mapping version changes whenever location or camera mapping changes. Never reuse a location ID for a different place; use a new dataset ID when starting a distinct collection campaign. IDs and object keys are deterministic for source/location/slot; a dataset ID must not change within one bucket/slot.
+Phase 2 supersedes the earlier three-field join key. Within each source table,
+`event_id` is the primary key, deduplication key and UTF-8 Kafka partition key;
+it is required and never fabricated. The exact composite join key is
+`data_mode + dataset_id + mapping_version + location_id + scheduled_ts`.
+`processing_run_id` tracks processing. Silver retains all five key components and
+has no string `join_key` column. `scheduled_ts` is preserved exactly, including
+seconds; for example `2026-12-20T10:20:18.000Z`. Coverage alone floors a temporary
+timestamp to a configured 10-minute slot; that slot is not a JOIN key.
+
+All timestamps are ISO 8601 UTC. `scheduled_ts` is the Cron slot, `fetched_ts` is
+after the full download, and `event_ts` is the source observation time only when
+reliably available (Open-Meteo `current.time` with UTC offset 0); otherwise it is
+null and never fabricated. A location ID is not a physical identity by itself:
+the same ID can occur in mapping versions 1 and 2 with different meaning. Resolve
+mappings by the full `(data_mode, dataset_id, mapping_version)` identity and JOIN
+all five components exactly. Mapping version changes whenever a location or
+Camera mapping changes. Dataset IDs remain stable within a collection campaign.
 
 Metadata sidecars contain `schema_version`, `event_id`, `dataset_id`, `location_id`, `mapping_version`, `scheduled_ts`, `event_ts`, `fetched_ts`, `source`, `data_mode` (`real`), `raw_uri`, `content_type`, and `size_bytes`. Camera also has `camera_id`, `image_uri` and `stale_indicator`. The raw URI uses `r2://traffic-raw/<key>`, an identifier, not a public URL. JSON bodies and JPEG bytes are unchanged from the provider. No speed ratio is calculated. The camera stale indicator is `unknown` unless Last-Modified is older than 20 minutes; this is a hint, not proof. JPEG signatures and size are checked, but image decoding and error-image detection are not exhaustive.
 
@@ -34,9 +44,9 @@ duplicate records and may indicate a partial day. Cross-micro-batch dedup occurs
 once across the fully captured day. Weather equality at different scheduled_ts is
 not duplication. is_raining is rain > 0; free_flow_speed NULL/0 gives NULL ratio.
 
-## Gold traffic_base v1
+## Gold traffic_base v2
 
-Gold uses a Vietnam local-date partition: `gold/traffic_base/date=YYYY-MM-DD/`.
+Gold v2 uses a Vietnam local-date partition: `gold/traffic_base_v2/date=YYYY-MM-DD/`; legacy `gold/traffic_base/` is retained unchanged.
 Silver UTC partitions intersecting the local day and configured collection window
 are required for TomTom, Weather and Camera Metadata, including their
 `_SUCCESS.json` and Parquet inventory. Camera detections are not a Gold input. The
@@ -45,10 +55,13 @@ sources; `scheduled_ts` remains UTC and unchanged.
 `time_slot` is the UTC timestamp floored to ten minutes. Multiple observations for
 one `(data_mode, dataset_id, mapping_version, location_id, time_slot)` are errors.
 The Gold primary key is that five-field tuple with `time_slot`; a 144-slot grid is
-required for each of the four locations configured in `configs/locations.yaml` and
-each dataset identity observed in the day, including entirely missing locations.
-Reject inputs with a different mapping version or an unknown location; current
-configuration must not be applied to a different historical mapping. Missing source
+required for each of the four locations in the mapping resolved for the exact
+`(data_mode, dataset_id, mapping_version)` identity, including entirely missing
+locations. Historical sample data uses immutable `configs/locations_v1.yaml`; the
+main configuration in `configs/locations.yaml` is mapping version 2 for the real
+identity. The two modes may share a dataset ID. Reject unsupported identity tuples,
+location IDs or Camera IDs; never apply the active mapping to a different historical
+mapping. Missing source
 values are null, never zero. Camera's source key is the five-field composite key
 plus `camera_id`; a Gold slot still requires one Camera observation. Inputs with
 multiple observations in one Gold slot fail validation. The configured camera ID

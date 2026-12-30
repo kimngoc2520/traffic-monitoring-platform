@@ -523,7 +523,15 @@ def test_gold_fingerprint_covers_schema_mapping_collection_and_output_prefix(mon
     changed_prefix = gold.input_fingerprint(
         inventory, date(2026, 12, 20), output_prefix="gold/traffic_base_v3"
     )
-    monkeypatch.setattr(gold, "configured_camera_mapping", lambda: {"loc": "cam-new"})
+    from src.common import location_mapping
+
+    original_resolver = location_mapping.resolve_mapping_for_mode
+
+    def changed_mapping_resolver(mode, config_dir=None):
+        resolved = original_resolver(mode, config_dir)
+        return {**resolved, "camera_mapping": {"loc": "cam-new"}}
+
+    monkeypatch.setattr(location_mapping, "resolve_mapping_for_mode", changed_mapping_resolver)
     changed_mapping = gold.input_fingerprint(
         inventory, date(2026, 12, 20), output_prefix="gold/traffic_base_v2"
     )
@@ -699,11 +707,100 @@ def test_configured_locations_resolves_relative_to_project_root(monkeypatch, tmp
 
     (tmp_path / "locations.yaml").write_text(
         'mapping_version: "test"\nlocations:\n'
-        "  - location_id: a\n  - location_id: b\n  - location_id: c\n  - location_id: d\n"
+        "  - location_id: a\n    camera_id: ca\n"
+        "  - location_id: b\n    camera_id: cb\n"
+        "  - location_id: c\n    camera_id: cc\n"
+        "  - location_id: d\n    camera_id: cd\n"
+    )
+    (tmp_path / "location_mappings.yaml").write_text(
+        "mappings:\n  - data_mode: sample\n    dataset_id: test-dataset\n"
+        "    mapping_version: test\n    config: locations.yaml\n"
     )
     monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
-    assert configured_locations() == ("test", ["a", "b", "c", "d"])
+    assert configured_locations("sample", "test-dataset", "test") == ("test", ["a", "b", "c", "d"])
 
+
+
+def test_mapping_versions_resolve_by_full_identity_with_shared_dataset_id():
+    from src.common.location_mapping import resolve_mapping
+
+    sample = resolve_mapping("sample", "hcmc-traffic-v2", "1")
+    real = resolve_mapping("real", "hcmc-traffic-v2", "2")
+    assert sample["dataset_id"] == real["dataset_id"]
+    assert sample["mapping_version"] == "1"
+    assert real["mapping_version"] == "2"
+    assert sample["location_ids"] == real["location_ids"]
+    assert sample["camera_mapping"]["loc-01"] != real["camera_mapping"]["loc-01"]
+    with pytest.raises(ValueError, match="Unsupported or ambiguous"):
+        resolve_mapping("sample", "hcmc-traffic-v2", "2")
+    with pytest.raises(ValueError, match="Unsupported or ambiguous"):
+        resolve_mapping("real", "unknown-dataset", "2")
+
+
+
+def test_silver_mapping_identity_and_camera_pair_are_fail_closed(spark):
+    from src.common.location_mapping import resolve_mapping, validate_mapping_frame
+
+    sample_mapping = resolve_mapping("sample", "hcmc-traffic-v2", "1")
+    real_mapping = resolve_mapping("real", "hcmc-traffic-v2", "2")
+    row = silver_record(
+        CAMERA_SILVER_SCHEMA,
+        "camera-event",
+        "loc-01",
+        datetime(2026, 12, 20, 10, 0),
+        data_mode="sample",
+        dataset_id="hcmc-traffic-v2",
+        mapping_version="1",
+        camera_id=sample_mapping["camera_mapping"]["loc-01"],
+    )
+    camera = spark.createDataFrame([row], CAMERA_SILVER_SCHEMA)
+    validate_mapping_frame(camera, "camera", sample_mapping)
+    with pytest.raises(ValueError, match="outside its resolved location mapping"):
+        validate_mapping_frame(camera, "camera", real_mapping)
+
+
+def test_sample_fingerprint_keeps_pre_merge_full_day_contract():
+    import hashlib
+    import json
+
+    import src.gold.traffic_base as gold
+    from src.common.location_mapping import resolve_mapping
+    from src.gold.schema import SCHEMA_VERSION, TRAFFIC_BASE_SCHEMA
+
+    inventory = [
+        {"source": source, "date": "2026-12-14", "fingerprint": f"{source}-etag"}
+        for source in ("tomtom", "weather", "camera")
+    ]
+    mapping = resolve_mapping("sample", "hcmc-traffic-v2", "1")
+    previous_identity = {
+        "data_mode": "sample",
+        "inputs": sorted((item["source"], item["date"], item["fingerprint"]) for item in inventory),
+        "output_prefix": gold.DEFAULT_GOLD_OUTPUT_PREFIX,
+        "gold_schema_version": SCHEMA_VERSION,
+        "gold_schema": TRAFFIC_BASE_SCHEMA.jsonValue(),
+        "gold_transform_version": gold.GOLD_TRANSFORM_VERSION,
+        "silver_schema_version": gold.SILVER_SCHEMA_VERSION,
+        "silver_schemas": {name: schema.jsonValue() for name, schema in gold.SCHEMAS.items()},
+        "source_paths": gold.SOURCE_PATHS,
+        "join_keys": gold.JOIN_KEYS,
+        "slot_minutes": gold.SLOT_MINUTES,
+        "timezone": gold.GOLD_TIMEZONE,
+        "locations": ("1", ["loc-01", "loc-02", "loc-03", "loc-04"]),
+        "camera_mapping": mapping["camera_mapping"],
+        "collection_window": None,
+    }
+    expected = hashlib.sha256(
+        json.dumps(previous_identity, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+    assert gold.input_fingerprint(
+        inventory,
+        date(2026, 12, 14),
+        gold.collection_window(
+            "sample", "2026-12-13T00:00:00Z", "2026-12-23T00:00:00Z"
+        ),
+        output_prefix=gold.DEFAULT_GOLD_OUTPUT_PREFIX,
+        mode="sample",
+    ) == expected
 
 def test_partial_collection_partition_discovery_and_slot_counts(monkeypatch):
     import src.gold.traffic_base as gold

@@ -27,10 +27,21 @@ def test_timezone_and_features(spark, env):
         spark,
         env,
         [
-            weather("utc", f"{DAY}T10:00", 0),
-            weather("vn", f"{DAY}T17:00", 25200),  # local time, +07:00 -> 10:00 UTC
-            weather("z", f"{DAY}T10:00:00Z", 25200),  # explicit zone wins
-            weather("rain", rain=2.0, precipitation=1.0, wind_speed_10m=10, weather_code=61),
+            weather("utc", f"{DAY}T10:00", 0, location_id="loc-01"),
+            weather(
+                "vn", f"{DAY}T17:00", 25200, location_id="loc-02"
+            ),  # local time, +07:00 -> 10:00 UTC
+            weather(
+                "z", f"{DAY}T10:00:00Z", 25200, location_id="loc-03"
+            ),  # explicit zone wins
+            weather(
+                "rain",
+                rain=2.0,
+                precipitation=1.0,
+                wind_speed_10m=10,
+                weather_code=61,
+                location_id="loc-04",
+            ),
         ],
     )
     assert {rows[k].hour_of_day for k in ("utc", "vn", "z", "rain")} == {10}
@@ -91,14 +102,27 @@ def test_rain_greater_than_precipitation_is_only_a_warning(spark, env):
 
 def test_time_zone_variants_normalise_to_utc(spark, env):
     cases = {
-        "a": (f"{DAY}T10:00:00Z", 0),
-        "b": (f"{DAY}T10:00:00+07:00", 0),
-        "c": (f"{DAY}T05:00:00-0500", 0),
-        "d": (f"{DAY}T10:00Z", 0),
-        "e": (f"{DAY}T17:00", 25200),
-        "f": (f"{DAY}T05:00", -18000),
+        "a": (f"{DAY}T10:00:00Z", 0, "loc-01", f"{DAY}T10:00:00Z"),
+        "b": (f"{DAY}T10:00:00+07:00", 0, "loc-02", f"{DAY}T10:00:00Z"),
+        "c": (f"{DAY}T05:00:00-0500", 0, "loc-03", f"{DAY}T10:00:00Z"),
+        "d": (f"{DAY}T10:00Z", 0, "loc-04", f"{DAY}T10:00:00Z"),
+        "e": (f"{DAY}T17:00", 25200, "loc-01", f"{DAY}T09:50:00Z"),
+        "f": (f"{DAY}T05:00", -18000, "loc-02", f"{DAY}T09:50:00Z"),
     }
-    write_bronze(env, "weather", [weather(k, when=w, offset=o) for k, (w, o) in cases.items()])
+    write_bronze(
+        env,
+        "weather",
+        [
+            weather(
+                event_id,
+                when=when,
+                offset=offset,
+                location_id=location_id,
+                scheduled_ts=scheduled_ts,
+            )
+            for event_id, (when, offset, location_id, scheduled_ts) in cases.items()
+        ],
+    )
     run_silver(spark, "weather", DAY, write=True)
     rows = {
         r.event_id: r.current_time.strftime("%H:%M")

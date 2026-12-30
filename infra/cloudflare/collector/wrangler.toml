@@ -12,10 +12,9 @@ binding = "TRAFFIC_BUCKET"
 bucket_name = "traffic-raw"
 
 [vars]
-DATASET_ID = "hcmc-traffic-v1"
+DATASET_ID = "hcmc-traffic-v2"
 ENABLE_TOMTOM = "true"
 ENABLE_CAMERA = "true"
 ENABLE_WEATHER = "true"
-
-# Mandatory UTC exclusive cutoff; change before enabling any source.
-COLLECTION_END = "2027-01-30T17:00:00Z"
+# Exclusive cutoff: 2027-02-01 00:00 Vietnam time (UTC+7).
+COLLECTION_END = "2027-01-31T17:00:00Z"
