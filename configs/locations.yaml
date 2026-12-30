@@ -1,4 +1,4 @@
-# Location IDs are scoped to dataset_id; v2 IDs differ from the v1 mapping.
+# Location IDs repeat across mapping versions; mapping_version is part of the identity.
 # Coordinates, camera views, road segments and directions require field verification.
 mapping_version: '2'
 locations:

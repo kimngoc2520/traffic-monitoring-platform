@@ -1,0 +1,10 @@
+# Exact source identity selects a mapping. Dataset IDs may be equal across modes.
+mappings:
+  - data_mode: sample
+    dataset_id: hcmc-traffic-v2
+    mapping_version: '1'
+    config: locations_v1.yaml
+  - data_mode: real
+    dataset_id: hcmc-traffic-v2
+    mapping_version: '2'
+    config: locations.yaml

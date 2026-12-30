@@ -1,29 +1,54 @@
-﻿.env
+﻿
+# ==================================================
+# Environment variables and secrets
+# ==================================================
+.env
 .env.*
 !.env.example
+*.env
+env.*
 
+# ==================================================
+# Python cache and test artifacts
+# ==================================================
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.ipynb_checkpoints/
 .coverage
 htmlcov/
 
+# ==================================================
+# Virtual environments and build artifacts
+# ==================================================
 .venv/
 venv/
 *.egg-info/
 dist/
 build/
 
+# ==================================================
+# Logs and runtime outputs
+# ==================================================
 *.log
 *.log.*
+logs/*.csv
+logs/*.json
+logs/*.log
 
+# ==================================================
+# Local data
+# ==================================================
 data/raw_local/**
 data/external/**
 !data/raw_local/.gitkeep
 !data/external/.gitkeep
 
+# ==================================================
+# Models and checkpoints
+# ==================================================
 *.pt
 *.pth
 *.onnx
@@ -37,7 +62,9 @@ data/external/**
 models/**/*
 !models/**/.gitkeep
 
-# Cloudflare collector local state, dependencies and secrets
+# ==================================================
+# Cloudflare collector: local state, dependencies and secrets
+# ==================================================
 **/node_modules/
 **/.wrangler/
 **/.dev.vars*

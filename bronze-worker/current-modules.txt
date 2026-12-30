@@ -1,0 +1,474 @@
+===== TYPES =====
+export const SOURCES = ["tomtom", "weather", "camera"] as const;
+export type Source = (typeof SOURCES)[number];
+
+/** Sidecar `.meta.json` (also stored in R2 customMetadata.contract). */
+export interface RawMetadata {
+  schema_version: string;
+  event_id: string;
+  dataset_id: string;
+  location_id: string;
+  mapping_version: string;
+  scheduled_ts: string;
+  /** null for tomtom and camera in the current Sample data. */
+  event_ts: string | null;
+  fetched_ts: string;
+  source: Source;
+  data_mode: string;
+  raw_uri: string;
+  content_type: string;
+  size_bytes: number;
+  // camera only
+  camera_id?: string;
+  image_uri?: string;
+  stale_indicator?: string;
+  // keep any extra field the crawler adds; Bronze does not drop fields
+  [extra: string]: unknown;
+}
+
+/** TomTom / Weather record. */
+export interface JsonRecord {
+  metadata: RawMetadata;
+  content: unknown;
+}
+
+/** Camera record: metadata only, the JPEG lives next to it in Bronze. */
+export interface CameraRecord {
+  metadata: RawMetadata;
+}
+
+export type BronzeRecord = JsonRecord | CameraRecord;
+
+/** How one day of Raw is laid out. Not hardcoded so Real can differ from Sample. */
+export interface DayLayout {
+  locations: string[];
+  intervalMinutes: number;
+  ticksPerBatch: number;
+}
+
+/** One Raw payload and its sidecar. */
+export interface FileRef {
+  location: string;
+  /** "HH-MM-SS" */
+  tick: string;
+  payloadKey: string;
+  metaKey: string;
+}
+===== STORAGE =====
+/**
+ * Storage abstraction shaped after what R2 really returns.
+ *
+ * - RawReader: read-only. Anything that touches Raw takes this type, so code
+ *   that calls put()/delete() on Raw does not compile.
+ * - BronzeStore: read + write, for the Data Lake bucket only.
+ *
+ * This is a compile-time guard. The real access limit is still which binding
+ * is declared in wrangler config and which token/permissions exist.
+ */
+
+export type PutValue = string | ArrayBuffer | Uint8Array | ReadableStream<Uint8Array>;
+
+export interface ObjectMetadata {
+  key: string;
+  size: number;
+  etag: string;
+  /** Present on get()/head(). On list() only when includeCustomMetadata is true. */
+  customMetadata?: Record<string, string>;
+}
+
+export interface StoredObject extends ObjectMetadata {
+  customMetadata: Record<string, string>;
+  /** Can be consumed once. Use text()/arrayBuffer() or pipe it to put(). */
+  body: ReadableStream<Uint8Array>;
+  text(): Promise<string>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface ListOptions {
+  prefix?: string;
+  cursor?: string;
+  /** Max 1000. A page may hold fewer objects than asked: only `truncated` says if more remain. */
+  limit?: number;
+  includeCustomMetadata?: boolean;
+}
+
+export interface ListResult {
+  objects: ObjectMetadata[];
+  truncated: boolean;
+  /** Set when truncated is true. */
+  cursor?: string;
+}
+
+export interface PutOptions {
+  customMetadata?: Record<string, string>;
+  contentType?: string;
+  /** Write only if the key does not exist yet. */
+  onlyIfAbsent?: boolean;
+  /** Write only if the current object has this etag. */
+  onlyIfEtag?: string;
+}
+
+export interface RawReader {
+  get(key: string): Promise<StoredObject | null>;
+  head(key: string): Promise<ObjectMetadata | null>;
+  list(options?: ListOptions): Promise<ListResult>;
+}
+
+export interface BronzeStore extends RawReader {
+  /** Resolves to null when a precondition (onlyIfAbsent / onlyIfEtag) failed; nothing was written. */
+  put(key: string, value: PutValue, options?: PutOptions): Promise<ObjectMetadata | null>;
+  delete(keys: string[]): Promise<void>;
+}
+
+/** Walk every page. Stops on `truncated === false`, never on page size. */
+export async function* listAll(
+  reader: RawReader,
+  options: Omit<ListOptions, "cursor"> = {},
+): AsyncGenerator<ObjectMetadata> {
+  let cursor: string | undefined;
+  do {
+    const page = await reader.list({ ...options, cursor });
+    yield* page.objects;
+    if (page.truncated && !page.cursor) {
+      throw new Error("list() was truncated but returned no cursor");
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor !== undefined);
+}
+
+export async function listAllKeys(
+  reader: RawReader,
+  options: Omit<ListOptions, "cursor"> = {},
+): Promise<string[]> {
+  const keys: string[] = [];
+  for await (const o of listAll(reader, options)) keys.push(o.key);
+  return keys;
+}
+===== R2 STORAGE =====
+import type {
+  BronzeStore,
+  ListOptions,
+  ListResult,
+  ObjectMetadata,
+  PutOptions,
+  PutValue,
+  RawReader,
+  StoredObject,
+} from "./storage";
+
+/**
+ * The slice of the Workers R2Bucket API the pipeline uses. Declared
+ * structurally so the adapters compile without importing Worker types; a real
+ * R2Bucket is assignable (checked in test/r2-types.test.ts).
+ */
+export interface R2ObjectLike {
+  key: string;
+  size: number;
+  etag: string;
+  customMetadata?: Record<string, string>;
+}
+export interface R2ObjectBodyLike extends R2ObjectLike {
+  body: ReadableStream;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  text(): Promise<string>;
+}
+export interface R2BucketLike {
+  get(key: string): Promise<R2ObjectBodyLike | null>;
+  head(key: string): Promise<R2ObjectLike | null>;
+  list(options?: {
+    prefix?: string;
+    cursor?: string;
+    limit?: number;
+    include?: ("customMetadata" | "httpMetadata")[];
+  }): Promise<{ objects: R2ObjectLike[]; truncated: boolean; cursor?: string }>;
+  put(
+    key: string,
+    value: string | ArrayBuffer | ArrayBufferView | ReadableStream,
+    options?: {
+      customMetadata?: Record<string, string>;
+      httpMetadata?: { contentType?: string };
+      onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string };
+    },
+  ): Promise<R2ObjectLike | null>;
+  delete(keys: string | string[]): Promise<void>;
+}
+
+const toMeta = (o: R2ObjectLike, withCustom: boolean): ObjectMetadata => ({
+  key: o.key,
+  size: o.size,
+  etag: o.etag,
+  ...(withCustom ? { customMetadata: o.customMetadata ?? {} } : {}),
+});
+
+/** Read-only view of a bucket. Has no put/delete methods at all. */
+export class R2RawReader implements RawReader {
+  constructor(protected readonly bucket: R2BucketLike) {}
+
+  async get(key: string): Promise<StoredObject | null> {
+    const o = await this.bucket.get(key);
+    if (!o) return null;
+    return {
+      ...toMeta(o, true),
+      customMetadata: o.customMetadata ?? {},
+      body: o.body as ReadableStream<Uint8Array>,
+      text: () => o.text(),
+      arrayBuffer: () => o.arrayBuffer(),
+    };
+  }
+
+  async head(key: string): Promise<ObjectMetadata | null> {
+    const o = await this.bucket.head(key);
+    return o ? toMeta(o, true) : null;
+  }
+
+  async list(options: ListOptions = {}): Promise<ListResult> {
+    const r = await this.bucket.list({
+      prefix: options.prefix,
+      cursor: options.cursor,
+      limit: options.limit,
+      ...(options.includeCustomMetadata ? { include: ["customMetadata" as const] } : {}),
+    });
+    return {
+      objects: r.objects.map((o) => toMeta(o, options.includeCustomMetadata === true)),
+      truncated: r.truncated,
+      ...(r.truncated ? { cursor: r.cursor } : {}),
+    };
+  }
+}
+
+/** Read + write. Use only with the Data Lake bucket (sample-traffic / real-traffic). */
+export class R2BronzeStore extends R2RawReader implements BronzeStore {
+  async put(key: string, value: PutValue, options: PutOptions = {}): Promise<ObjectMetadata | null> {
+    const onlyIf =
+      options.onlyIfAbsent ? { etagDoesNotMatch: "*" }
+      : options.onlyIfEtag !== undefined ? { etagMatches: options.onlyIfEtag }
+      : undefined;
+    const o = await this.bucket.put(key, value, {
+      customMetadata: options.customMetadata,
+      httpMetadata: options.contentType ? { contentType: options.contentType } : undefined,
+      onlyIf,
+    });
+    return o ? toMeta(o, true) : null;
+  }
+
+  async delete(keys: string[]): Promise<void> {
+    if (keys.length === 0) return;
+    await this.bucket.delete(keys);
+  }
+}
+===== TRANSFORM =====
+import { DataError } from "./errors";
+import { SOURCES } from "./types";
+import type { CameraRecord, JsonRecord, RawMetadata, Source } from "./types";
+
+const REQUIRED_STRINGS = [
+  "schema_version",
+  "event_id",
+  "dataset_id",
+  "location_id",
+  "mapping_version",
+  "scheduled_ts",
+  "fetched_ts",
+  "source",
+  "data_mode",
+  "raw_uri",
+  "content_type",
+] as const;
+
+const stripBom = (s: string) => (s.charCodeAt(0) === 0xfeff ? s.slice(1) : s);
+
+/** Parse and check a sidecar (or customMetadata.contract). event_ts may be null. */
+export function parseMetadata(input: unknown, objectKey?: string): RawMetadata {
+  let value: unknown = input;
+  if (typeof input === "string") {
+    try {
+      value = JSON.parse(stripBom(input));
+    } catch {
+      throw new DataError("metadata is not valid JSON", objectKey);
+    }
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new DataError("metadata must be a JSON object", objectKey);
+  }
+  const m = value as Record<string, unknown>;
+  for (const field of REQUIRED_STRINGS) {
+    if (typeof m[field] !== "string" || m[field] === "") {
+      throw new DataError(`metadata missing or empty field: ${field}`, objectKey);
+    }
+  }
+  if (!(SOURCES as readonly string[]).includes(m.source as string)) {
+    throw new DataError(`unknown source: ${String(m.source)}`, objectKey);
+  }
+  if (m.event_ts !== null && typeof m.event_ts !== "string") {
+    throw new DataError("event_ts must be a string or null", objectKey);
+  }
+  if (typeof m.size_bytes !== "number" || !Number.isInteger(m.size_bytes) || m.size_bytes < 0) {
+    throw new DataError("size_bytes must be a non-negative integer", objectKey);
+  }
+  return m as RawMetadata;
+}
+
+function assertSource(metadata: RawMetadata, expected: Source, objectKey?: string): void {
+  if (metadata.source !== expected) {
+    throw new DataError(`expected source ${expected}, metadata says ${metadata.source}`, objectKey);
+  }
+}
+
+/** TomTom / Weather: keep every metadata field and the whole payload. */
+export function toJsonRecord(
+  expected: Exclude<Source, "camera">,
+  metadata: RawMetadata,
+  payloadText: string,
+  objectKey?: string,
+): JsonRecord {
+  assertSource(metadata, expected, objectKey);
+  let content: unknown;
+  try {
+    content = JSON.parse(stripBom(payloadText));
+  } catch {
+    throw new DataError("payload is not valid JSON", objectKey);
+  }
+  return { metadata, content };
+}
+
+/**
+ * Camera: metadata only. raw_uri keeps pointing at Raw (provenance),
+ * image_uri is rewritten to the JPEG copy in Bronze.
+ */
+export function toCameraRecord(
+  metadata: RawMetadata,
+  bronzeImageUri: string,
+  objectKey?: string,
+): CameraRecord {
+  assertSource(metadata, "camera", objectKey);
+  return { metadata: { ...metadata, image_uri: bronzeImageUri } };
+}
+
+/** One JSON object per line, newline-terminated. Empty input gives "". */
+export function toJsonl(records: readonly unknown[]): string {
+  return records.map((r) => JSON.stringify(r) + "\n").join("");
+}
+===== KEYS =====
+import type { DayLayout, FileRef, Source } from "./types";
+
+/** Sample: 4 locations, one tick every 10 min, 12 ticks per batch = 48 files. */
+export const DEFAULT_LAYOUT: DayLayout = {
+  locations: ["loc-01", "loc-02", "loc-03", "loc-04"],
+  intervalMinutes: 10,
+  ticksPerBatch: 12,
+};
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+
+export function validateLayout(layout: DayLayout): void {
+  const { intervalMinutes, ticksPerBatch, locations } = layout;
+  if (locations.length === 0) throw new RangeError("layout needs at least one location");
+  if (!Number.isInteger(intervalMinutes) || intervalMinutes <= 0 || 1440 % intervalMinutes !== 0) {
+    throw new RangeError(`intervalMinutes must divide 1440, got ${intervalMinutes}`);
+  }
+  const ticks = 1440 / intervalMinutes;
+  if (!Number.isInteger(ticksPerBatch) || ticksPerBatch <= 0 || ticks % ticksPerBatch !== 0) {
+    throw new RangeError(`ticksPerBatch must divide ${ticks}, got ${ticksPerBatch}`);
+  }
+}
+
+export const ticksPerDay = (l: DayLayout) => 1440 / l.intervalMinutes;
+export const batchesPerDay = (l: DayLayout) => ticksPerDay(l) / l.ticksPerBatch;
+export const filesPerBatch = (l: DayLayout) => l.ticksPerBatch * l.locations.length;
+
+/** tick index 0 -> "00-00-00", 1 -> "00-10-00" (interval 10), ... */
+export function tickName(index: number, intervalMinutes: number): string {
+  const minutes = index * intervalMinutes;
+  if (!Number.isInteger(index) || index < 0 || minutes >= 1440) {
+    throw new RangeError(`tick index out of range: ${index}`);
+  }
+  return `${pad(Math.floor(minutes / 60))}-${pad(minutes % 60)}-00`;
+}
+
+export function assertDate(date: string): void {
+  if (!DATE_RE.test(date)) throw new RangeError(`date must be YYYY-MM-DD, got "${date}"`);
+}
+
+export const payloadExt = (source: Source) => (source === "camera" ? "jpg" : "json");
+
+/** Key of one Raw payload, e.g. tomtom/date=2026-12-13/loc-01/00-00-00.json */
+export const payloadKeyFor = (source: Source, date: string, location: string, tick: string) =>
+  `${source}/date=${date}/${location}/${tick}.${payloadExt(source)}`;
+
+/** "00-10-00" on 2026-12-13 -> "2026-12-13T00:10:00.000Z" (all Raw timestamps are UTC). */
+export const scheduledTs = (date: string, tick: string) => `${date}T${tick.replace(/-/g, ":")}.000Z`;
+
+/** event_id format seen in Sample: hcmc-traffic-v2:tomtom:loc-01:2026-12-13T00:00:00.000Z */
+export const eventIdFor = (datasetId: string, source: Source, location: string, scheduled: string) =>
+  `${datasetId}:${source}:${location}:${scheduled}`;
+
+/**
+ * The 48 Raw files of one batch, computed from the layout (no ListObjects needed).
+ * batchIndex is 0-based. Order: by time, then by location.
+ */
+export function batchFiles(
+  source: Source,
+  date: string,
+  batchIndex: number,
+  layout: DayLayout = DEFAULT_LAYOUT,
+): FileRef[] {
+  assertDate(date);
+  validateLayout(layout);
+  const total = batchesPerDay(layout);
+  if (!Number.isInteger(batchIndex) || batchIndex < 0 || batchIndex >= total) {
+    throw new RangeError(`batchIndex must be 0..${total - 1}, got ${batchIndex}`);
+  }
+  const files: FileRef[] = [];
+  const firstTick = batchIndex * layout.ticksPerBatch;
+  for (let t = firstTick; t < firstTick + layout.ticksPerBatch; t++) {
+    const tick = tickName(t, layout.intervalMinutes);
+    for (const location of layout.locations) {
+      const base = `${source}/date=${date}/${location}/${tick}`;
+      files.push({
+        location,
+        tick,
+        payloadKey: `${base}.${payloadExt(source)}`,
+        metaKey: `${base}.meta.json`,
+      });
+    }
+  }
+  return files;
+}
+
+// ---- Bronze keys (batchIndex 0-based, file names 1-based: batch-001) ----
+
+export const bronzeDataKey = (source: Source, date: string) =>
+  `bronze/${source}/date=${date}/data.jsonl`;
+
+export const bronzeBatchKey = (source: Source, date: string, batchIndex: number) =>
+  `bronze/${source}/date=${date}/_checkpoint/batch-${pad(batchIndex + 1, 3)}.jsonl`;
+
+export const bronzeImageKey = (date: string, location: string, tick: string) =>
+  `bronze/camera/date=${date}/images/${location}/${tick}.jpg`;
+
+export const toR2Uri = (bucket: string, key: string) => `r2://${bucket}/${key}`;
+===== ERRORS =====
+/**
+ * Data-level error: the input itself is bad (invalid JSON, missing metadata...).
+ * Retrying the same input will not fix it, so Workflow steps should treat it
+ * as non-retryable. System errors (R2 down, timeout) are anything else.
+ */
+export class DataError extends Error {
+  readonly kind = "data" as const;
+  constructor(
+    message: string,
+    readonly objectKey?: string,
+  ) {
+    super(message);
+    this.name = "DataError";
+  }
+}
+
+/** Wrong or unsafe configuration (e.g. a Sample worker pointed at a Real bucket). */
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}

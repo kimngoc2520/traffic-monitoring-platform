@@ -1,0 +1,15 @@
+.git
+.venv
+.env
+.env.*
+env.*
+**/__pycache__
+**/.pytest_cache
+**/node_modules
+**/checkpoints
+**/.wrangler
+notebooks
+data
+.aws
+.codex
+.agents

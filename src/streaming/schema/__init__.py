@@ -1,1 +1,1 @@
-"""Streaming schemas. Schema definitions are not implemented yet."""
+"""Bronze envelopes and Silver schemas; Camera traffic counts remain a scaffold."""

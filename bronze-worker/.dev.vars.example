@@ -1,0 +1,2 @@
+# Copy to .dev.vars (never commit it) and pick your own token.
+AUDIT_TOKEN=change-me-to-a-long-random-string
